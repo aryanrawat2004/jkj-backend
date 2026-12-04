@@ -174,6 +174,9 @@ test("server generates secure common exam codes, forwards login errors, and rate
       const body = JSON.parse(options.body);
       receivedRpcPayload = body;
       if (body.action === "admin.setExamCode") {
+        if (options.headers.Authorization === "Bearer older.two.three") {
+          return Response.json({ code: "PT400", message: "Unknown action." }, { status: 400 });
+        }
         return Response.json({
           examCodeHint: "JKJ-***2X",
           examCodeVersion: 2,
@@ -182,7 +185,11 @@ test("server generates secure common exam codes, forwards login errors, and rate
       }
       if (body.action === "exam.login") {
         if (body.payload.examCode === "EXPIRED") {
-          return Response.json({ ok: false, status: 403, error: "This examination code has expired." });
+          return Response.json({
+            ok: false,
+            status: 403,
+            error: "This examination code has expired.",
+          });
         }
         return Response.json({
           ok: false,
@@ -212,6 +219,15 @@ test("server generates secure common exam codes, forwards login errors, and rate
   assert.match(genData.generatedCode, /^JKJ-[A-Z0-9]{6}$/);
   assert.equal(receivedRpcPayload.action, "admin.setExamCode");
   assert.equal(receivedRpcPayload.payload.examCode, genData.generatedCode);
+  const legacy = await fetch(`${base}/portal`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer older.two.three" },
+    body: JSON.stringify({ action: "admin.generateExamCode", payload: {} }),
+  });
+  assert.equal(legacy.status, 503);
+  assert.deepEqual(await legacy.json(), {
+    error: "Run common-exam-code-upgrade.sql in Supabase to enable common exam codes.",
+  });
 
   const expiredRes = await fetch(`${base}/employee`, {
     method: "POST",

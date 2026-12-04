@@ -13,5 +13,8 @@
   },
   "dependencies": {
     "pdfkit": "^0.21.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1"
   }
 }

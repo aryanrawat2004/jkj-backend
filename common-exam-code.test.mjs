@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { PGlite } from "@electric-sql/pglite";
+
+async function createTestDb() {
+  const db = new PGlite();
+  const actor = "00000000-0000-0000-0000-000000000001";
+  await db.exec(`
+    create role anon; create role authenticated; create schema auth;
+    create table auth.users (id uuid, email text, email_confirmed_at timestamptz);
+    create function auth.uid() returns uuid language sql stable as $$
+      select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+    $$;
+    insert into auth.users values ('${actor}', 'admin@jkj.com', now());
+  `);
+  for (const file of [
+    "setup.sql",
+    "common-exam-code-upgrade.sql",
+    // Run upgrade a second time to verify idempotency
+    "common-exam-code-upgrade.sql",
+  ]) {
+    await db.exec(await readFile(new URL(file, import.meta.url), "utf8"));
+  }
+  await db.exec(`
+    insert into jkj_private.employees (employee_code, name, department)
+    values ('1045', 'Fixture One', 'CR'), ('378', 'Fixture Two', 'SALES'),
+           ('1004', 'Fixture Three', 'SALES'), ('1036', 'Fixture Four', 'SALES'),
+           ('1055', 'Fixture Five', 'SALES');
+  `);
+
+  const adminCall = (action, payload = {}, id = actor) =>
+    db.transaction(async (tx) => {
+      await tx.exec("set local role authenticated");
+      await tx.query("select set_config('request.jwt.claim.sub', $1, true)", [id]);
+      return (
+        await tx.query("select public.jkj_portal($1, $2) as data", [
+          action,
+          JSON.stringify(payload),
+        ])
+      ).rows[0].data;
+    });
+
+  const empCall = (action, payload = {}, token = null) =>
+    db.transaction(async (tx) => {
+      await tx.exec("set local role anon");
+      return (
+        await tx.query("select public.jkj_employee_portal($1, $2, $3) as data", [
+          action,
+          JSON.stringify(payload),
+          token,
+        ])
+      ).rows[0].data;
+    });
+
+  return { db, adminCall, empCall };
+}
+
+test("browser Back preserves answers and requires admin re-entry", async (t) => {
+  const { db, adminCall, empCall } = await createTestDb();
+  t.after(() => db.close());
+  const upgrade = await readFile(new URL("exam-back-lock-upgrade.sql", import.meta.url), "utf8");
+  await db.exec(upgrade);
+  await db.exec(upgrade);
+  await adminCall("admin.setAccessSettings", { examCode: "JKJ-8K4P2X", accessEnabled: true });
+  const credentials = { employeeCode: "1045", examCode: "JKJ-8K4P2X" };
+  const { token } = await empCall("exam.login", credentials);
+  const started = await empCall("exam.start", { confirmed: true }, token);
+  assert.equal(started.backLockEnabled, true);
+  const questionId = started.attempt.questions[0].id;
+  await empCall("exam.answer", { questionId, option: 2 }, token);
+  assert.deepEqual(await empCall("exam.leave", {}, token), { locked: true });
+  assert.deepEqual(await empCall("exam.leave", {}, token), { locked: true });
+  await assert.rejects(empCall("exam.submit", {}, token), { code: "PT423" });
+  assert.equal((await empCall("exam.login", credentials)).status, 423);
+
+  const row = (await adminCall("admin.overview")).employees.find((emp) => emp.code === "1045");
+  assert.equal(row.status, "not_submitted");
+  assert.equal(row.exitReason, "browser_back");
+  const review = await adminCall("admin.review", { id: row.attemptId });
+  assert.equal(review.submittedAt, null);
+  assert.equal(review.answers[questionId], 2);
+
+  const payload = { employeeId: row.id };
+  await assert.rejects(
+    adminCall("admin.allowReentry", payload, "00000000-0000-0000-0000-000000000002"),
+    { code: "PT403" },
+  );
+  await adminCall("admin.allowReentry", payload);
+  await assert.rejects(empCall("exam.status", {}, token), { code: "PT401" });
+  const nextLogin = await empCall("exam.login", credentials);
+  const resumed = await empCall("exam.status", {}, nextLogin.token);
+  assert.equal(resumed.attempt.status, "in_progress");
+  assert.equal(resumed.attempt.answers[questionId], 2);
+  assert.ok(Date.parse(resumed.attempt.deadline) >= Date.parse(started.attempt.deadline));
+});
+
+test("common exam code login, details confirmation, randomization, resume, security & retest flow", async (t) => {
+  const { db, adminCall, empCall } = await createTestDb();
+  t.after(() => db.close());
+
+  // 1. Admin configures access settings & common exam code
+  const codeSet = await adminCall("admin.setAccessSettings", {
+    examName: "JKJ Employee Profitability Assessment",
+    totalMarks: 100,
+    durationMinutes: 60,
+    accessEnabled: true,
+    examCode: "JKJ-8K4P2X",
+  });
+  assert.equal(codeSet.examCodeVersion, 1);
+  assert.ok(codeSet.examCodeHint.startsWith("JKJ"));
+
+  const overview = await adminCall("admin.overview");
+  assert.equal(overview.questions.length, 75);
+  assert.equal(overview.accessSettings.hasExamCode, true);
+  assert.equal(overview.accessSettings.accessEnabled, true);
+  assert.equal(overview.totalMarks, 100);
+
+  // 2. Multiple different employees log in using the SAME common code
+  const login1 = await empCall("exam.login", { employeeCode: "1045", examCode: "jkj-8k4p2x" });
+  const login2 = await empCall("exam.login", { employeeCode: "378", examCode: "JKJ-8K4P2X" });
+  assert.match(login1.token, /^[a-f0-9]{64}$/);
+  assert.match(login2.token, /^[a-f0-9]{64}$/);
+  assert.equal(login1.employee.code, "1045");
+  assert.equal(login1.employee.department, "CR");
+  assert.equal(login2.employee.code, "378");
+  assert.equal(login2.employee.department, "SALES");
+
+  // 3. Invalid employee ID rejected without leaking employee info
+  const badId = await empCall("exam.login", { employeeCode: "NOPE999", examCode: "JKJ-8K4P2X" });
+  assert.equal(badId.ok, false);
+  assert.equal(badId.status, 401);
+  assert.equal(badId.employee, undefined);
+
+  // 4. Incorrect exam code rejected & triggers temporary lockout after 5 failed attempts
+  for (let i = 0; i < 4; i++) {
+    const wrong = await empCall("exam.login", { employeeCode: "1004", examCode: "WRONG1" });
+    assert.equal(wrong.ok, false);
+    assert.equal(wrong.status, 401);
+  }
+  const fifth = await empCall("exam.login", { employeeCode: "1004", examCode: "WRONG1" });
+  assert.equal(fifth.ok, false);
+  assert.equal(fifth.status, 429);
+
+  // Even valid code is blocked while temporarily locked out
+  const locked = await empCall("exam.login", { employeeCode: "1004", examCode: "JKJ-8K4P2X" });
+  assert.equal(locked.ok, false);
+  assert.equal(locked.status, 429);
+
+  // 5. Timer does not start during login or confirmation (exam.status has attempt: null)
+  const beforeStart = await empCall("exam.status", {}, login1.token);
+  assert.equal(beforeStart.attempt, null);
+  assert.equal(beforeStart.totalQuestions, 75);
+  assert.equal(beforeStart.totalMarks, 100);
+
+  // 6. Details confirmation is mandatory
+  await assert.rejects(empCall("exam.start", { confirmed: false }, login1.token), {
+    code: "PT400",
+  });
+
+  // 7. Start exam for both employees; verify independent randomization of questions and options
+  const start1 = await empCall("exam.start", { confirmed: true }, login1.token);
+  const start2 = await empCall("exam.start", { confirmed: true }, login2.token);
+  assert.equal(start1.attempt.status, "in_progress");
+  assert.equal(start1.attempt.questions.length, 75);
+  assert.equal(start2.attempt.questions.length, 75);
+
+  const qOrder1 = start1.attempt.questions.map((q) => q.id).join(",");
+  const qOrder2 = start2.attempt.questions.map((q) => q.id).join(",");
+  assert.notEqual(qOrder1, qOrder2);
+
+  // Check option shuffling preserved sourceIndex and differs on at least one question
+  const optMap1 = new Map(
+    start1.attempt.questions.map((q) => [q.id, q.options.map((o) => o.sourceIndex).join(",")]),
+  );
+  const optDiffCount = start2.attempt.questions.filter(
+    (q) => optMap1.get(q.id) !== q.options.map((o) => o.sourceIndex).join(","),
+  ).length;
+  assert.ok(optDiffCount > 0, "Expected answer option order to be randomized across employees");
+
+  // 8. Save answer and review flag; refresh/resume preserves exact sequence, answers, flags, and deadline
+  const firstQ = start1.attempt.questions[0];
+  await empCall("exam.answer", { questionId: firstQ.id, option: 2 }, login1.token);
+  await empCall("exam.flag", { questionId: firstQ.id }, login1.token);
+
+  // Regenerating exam code invalidates old code for new logins WITHOUT interrupting active attempt!
+  await adminCall("admin.setAccessSettings", { examCode: "JKJ-NEW999" });
+  const staleCode = await empCall("exam.login", { employeeCode: "1036", examCode: "JKJ-8K4P2X" });
+  assert.equal(staleCode.ok, false);
+  assert.equal(staleCode.status, 401);
+  // Existing session continues seamlessly
+  const resumedStatus = await empCall("exam.status", {}, login1.token);
+  assert.equal(resumedStatus.attempt.questions[0].id, firstQ.id);
+  assert.equal(resumedStatus.attempt.answers[firstQ.id], 2);
+  assert.deepEqual(resumedStatus.attempt.reviewFlags, [firstQ.id]);
+  assert.equal(resumedStatus.attempt.deadline, start1.attempt.deadline);
+
+  // Re-login on a new session invalidates previous session token (one active session per employee)
+  const relogin1 = await empCall("exam.login", { employeeCode: "1045", examCode: "JKJ-NEW999" });
+  assert.equal(relogin1.hasInProgressAttempt, true);
+  await assert.rejects(empCall("exam.status", {}, login1.token), { code: "PT401" });
+  const resumedStart = await empCall("exam.start", { confirmed: true }, relogin1.token);
+  assert.equal(resumedStart.attempt.deadline, start1.attempt.deadline);
+  assert.equal(resumedStart.attempt.answers[firstQ.id], 2);
+
+  // 9. Submit exam; subsequent login is rejected with required message
+  const submitted = await empCall("exam.submit", {}, relogin1.token);
+  assert.equal(submitted.attempt.status, "submitted");
+  const afterSubmit = await empCall("exam.login", { employeeCode: "1045", examCode: "JKJ-NEW999" });
+  assert.equal(afterSubmit.ok, false);
+  assert.equal(afterSubmit.status, 409);
+  assert.match(afterSubmit.error, /already completed this examination/);
+
+  // 10. HR authorizes retest -> allows fresh attempt while archiving old attempt
+  const emp1045 = overview.employees.find((e) => e.code === "1045");
+  await adminCall("admin.authorizeRetest", { employeeId: emp1045.id });
+  const retestLogin = await empCall("exam.login", { employeeCode: "1045", examCode: "JKJ-NEW999" });
+  assert.equal(retestLogin.hasInProgressAttempt, false);
+  const retestStart = await empCall("exam.start", { confirmed: true }, retestLogin.token);
+  assert.equal(retestStart.attempt.status, "in_progress");
+
+  // 11. Inactive employee rejected
+  const emp1036 = overview.employees.find((e) => e.code === "1036");
+  await adminCall("admin.updateEmployee", { id: emp1036.id, active: false });
+  const inactiveRes = await empCall("exam.login", { employeeCode: "1036", examCode: "JKJ-NEW999" });
+  assert.equal(inactiveRes.ok, false);
+  assert.equal(inactiveRes.status, 403);
+
+  // 12. Expired examination code rejected
+  await adminCall("admin.setAccessSettings", { codeExpiresAt: "2020-01-01T00:00:00Z" });
+  const expiredCodeRes = await empCall("exam.login", {
+    employeeCode: "1055",
+    examCode: "JKJ-NEW999",
+  });
+  assert.equal(expiredCodeRes.ok, false);
+  assert.equal(expiredCodeRes.status, 403);
+  assert.match(expiredCodeRes.error.toLowerCase(), /expired/);
+
+  // 13. Expired attempt deadline finalizes instead of allowing restart
+  await adminCall("admin.setAccessSettings", { codeExpiresAt: null });
+  await db.query(
+    "update jkj_private.attempts set deadline = clock_timestamp() - interval '1 minute' where employee_id = $1 and is_current",
+    [overview.employees.find((e) => e.code === "378").id],
+  );
+  const expiredAttemptRes = await empCall("exam.login", {
+    employeeCode: "378",
+    examCode: "JKJ-NEW999",
+  });
+  assert.equal(expiredAttemptRes.ok, false);
+  assert.equal(expiredAttemptRes.status, 409);
+});

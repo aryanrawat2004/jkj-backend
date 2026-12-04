@@ -18,6 +18,7 @@ const actions = new Set([
   "admin.addEmployeeProfile",
   "admin.updateEmployee",
   "admin.authorizeRetest",
+  "admin.allowReentry",
   "admin.setDuration",
   "admin.setAccessSettings",
   "admin.setExamCode",
@@ -37,9 +38,15 @@ const employeeActions = new Set([
   "exam.answer",
   "exam.flag",
   "exam.submit",
+  "exam.leave",
   "exam.logEvent",
 ]);
 const paths = new Set(["/api/portal", "/api/employee", "/api/reports/pdf"]);
+const examAccessActions = new Set([
+  "admin.setAccessSettings",
+  "admin.setExamCode",
+  "admin.revokeExamCode",
+]);
 
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -80,7 +87,14 @@ async function readJson(request) {
   }
 }
 
-async function callSupabaseRpc({ base, publishableKey, fetchImpl, endpoint, authorization, payload }) {
+async function callSupabaseRpc({
+  base,
+  publishableKey,
+  fetchImpl,
+  endpoint,
+  authorization,
+  payload,
+}) {
   const upstream = await fetchImpl(new URL(`/rest/v1/rpc/${endpoint}`, base), {
     method: "POST",
     headers: {
@@ -93,8 +107,18 @@ async function callSupabaseRpc({ base, publishableKey, fetchImpl, endpoint, auth
   });
   const data = await upstream.json().catch(() => null);
   if (!upstream.ok) {
-    if (data?.code === "PGRST202")
-      throw new HttpError(503, "The exam database is awaiting setup.");
+    if (data?.code === "PGRST202") throw new HttpError(503, "The exam database is awaiting setup.");
+    if (
+      data?.code === "PT400" &&
+      data.message === "Unknown action." &&
+      endpoint === "jkj_portal" &&
+      examAccessActions.has(payload.action)
+    ) {
+      throw new HttpError(
+        503,
+        "Run common-exam-code-upgrade.sql in Supabase to enable common exam codes.",
+      );
+    }
     if (
       data?.code === `PT${upstream.status}` &&
       upstream.status >= 400 &&
@@ -153,7 +177,8 @@ async function buildAdminReport({
   const totalQuestions = Array.isArray(overview.questions) ? overview.questions.length : 0;
 
   const finishedRows = filtered.filter(
-    (entry) => entry.attemptId && (entry.status === "submitted" || entry.status === "expired"),
+    (entry) =>
+      entry.attemptId && ["submitted", "expired", "not_submitted"].includes(entry.status),
   );
 
   const reviewByAttemptId = new Map();
@@ -433,7 +458,10 @@ export function createApp({
       let rpcAction = body.action;
       let rpcPayload = body.payload;
       let generatedCode = null;
-      if (!employee && (body.action === "admin.generateExamCode" || body.action === "admin.regenerateExamCode")) {
+      if (
+        !employee &&
+        (body.action === "admin.generateExamCode" || body.action === "admin.regenerateExamCode")
+      ) {
         generatedCode = generateCommonExamCode();
         rpcAction = "admin.setExamCode";
         rpcPayload = { ...body.payload, examCode: generatedCode };
@@ -461,7 +489,10 @@ export function createApp({
               recordFailure(clientEmpRateKey, now);
             }
           }
-          throw new HttpError(data.status, data.error || "Invalid Employee ID or Common Exam Code.");
+          throw new HttpError(
+            data.status,
+            data.error || "Invalid Employee ID or Common Exam Code.",
+          );
         }
         if (!data.token) {
           recordFailure(clientIpRateKey, now);
@@ -475,6 +506,9 @@ export function createApp({
       }
 
       if (generatedCode) {
+        if (!Number.isInteger(data.examCodeVersion)) {
+          throw new HttpError(502, "Supabase did not confirm that the exam code was saved.");
+        }
         data.generatedCode = generatedCode;
       }
 
@@ -504,13 +538,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
+  const origins = (process.env.FRONTEND_ORIGINS ?? "http://localhost:8082,http://127.0.0.1:8082")
+    .split(",")
+    .map((origin) => origin.trim());
+  if (process.env.RENDER_EXTERNAL_HOSTNAME === "jkj-backend.onrender.com") {
+    origins.push("https://jkj-exam.vercel.app");
+  }
   const server = createApp({
     employeeDetails,
     supabaseUrl: process.env.SUPABASE_URL,
     publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
-    origins: (process.env.FRONTEND_ORIGINS ?? "http://localhost:8082,http://127.0.0.1:8082")
-      .split(",")
-      .map((origin) => origin.trim()),
+    origins,
   });
   const port = Number(process.env.PORT ?? 8083);
   server.listen(port, process.env.HOST ?? "127.0.0.1", () => {

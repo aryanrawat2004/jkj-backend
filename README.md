@@ -22,3 +22,11 @@ The allowlist entry and the Auth account are separate. If `auth_account_exists` 
 ## Desktop admin upgrade
 
 For an existing database, run admin-workspace.sql to enable question editing, optional Hindi translations, and employee details on new records. Run employee-details.local.sql to backfill department and joining date for the existing roster. Keep the local employee-details files private. The local API can also show the workbook values before the backfill.
+
+## Common exam codes
+
+Run [common-exam-code-upgrade.sql](common-exam-code-upgrade.sql) in the project's Supabase SQL Editor after the base setup and any older workspace upgrades. This enables Generate Code and switches employee sign-in to employee ID and a saved common code. If the dashboard reports that code setup is required, apply this script and refresh the page.
+
+Run [exam-back-lock-upgrade.sql](exam-back-lock-upgrade.sql) next. It enables the browser Back interruption flow, retains saved answers without submitting, and lets admins restore access to the same attempt. If the common code upgrade is rerun, apply the Back lock upgrade again afterward.
+
+Apply the common exam code upgrade last if you rerun setup.sql or admin-workspace.sql, since both define older RPC versions. Run `npm test` to verify the Node API and the local Postgres flow.

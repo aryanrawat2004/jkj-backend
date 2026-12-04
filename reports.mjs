@@ -22,6 +22,7 @@ const STATUS_LABELS = {
   submitted: "Submitted",
   in_progress: "In progress",
   expired: "Time expired",
+  not_submitted: "Not submitted",
   not_started: "Not started",
 };
 
@@ -29,6 +30,7 @@ const STATUS_BADGE = {
   submitted: { bg: COLORS.submittedBg, fg: COLORS.submittedFg },
   in_progress: { bg: COLORS.inProgressBg, fg: COLORS.inProgressFg },
   expired: { bg: COLORS.expiredBg, fg: COLORS.expiredFg },
+  not_submitted: { bg: "#FDE8EA", fg: "#881337" },
   not_started: { bg: COLORS.notStartedBg, fg: COLORS.notStartedFg },
 };
 
@@ -90,7 +92,7 @@ export function computeSummaryAndDepartments(employees) {
     if (emp.status === "submitted") summary.submitted++;
     else if (emp.status === "in_progress") summary.inProgress++;
     else if (emp.status === "expired") summary.expired++;
-    else summary.notStarted++;
+    else if (emp.status === "not_started") summary.notStarted++;
 
     const dept = emp.department?.trim() || "Unassigned";
     const entry = deptMap.get(dept) ?? {
@@ -109,7 +111,7 @@ export function computeSummaryAndDepartments(employees) {
     if (emp.status === "submitted") entry.submitted++;
     else if (emp.status === "in_progress") entry.inProgress++;
     else if (emp.status === "expired") entry.expired++;
-    else entry.notStarted++;
+    else if (emp.status === "not_started") entry.notStarted++;
 
     if (emp.status === "submitted" || emp.status === "expired") {
       entry.finished++;
@@ -155,7 +157,8 @@ export function filterEmployees(employees, filters = {}) {
       !search ||
       emp.name?.toLocaleLowerCase().includes(search) ||
       emp.code?.toLocaleLowerCase().includes(search) ||
-      emp.department?.toLocaleLowerCase().includes(search);
+      emp.department?.toLocaleLowerCase().includes(search) ||
+      emp.branch?.toLocaleLowerCase().includes(search);
     return matchesStatus && matchesDept && matchesSearch;
   });
 }
@@ -453,7 +456,7 @@ export async function generateIndividualPdf({ employee, review, generatedAt }) {
       )
       .fontSize(8.5)
       .text(
-        `Answered: ${answeredCount} of ${total}   |   Submitted: ${formatDateTime(review.submittedAt)}   |   Generated: ${formatDateTime(generatedAt)}`,
+        `Answered: ${answeredCount} of ${total}   |   ${review.exitReason === "browser_back" ? "Not submitted - Browser Back" : `Submitted: ${formatDateTime(review.submittedAt)}`}   |   Generated: ${formatDateTime(generatedAt)}`,
         56,
         92,
       );
