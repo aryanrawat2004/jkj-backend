@@ -1,0 +1,519 @@
+import { randomInt } from "node:crypto";
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import {
+  computeSummaryAndDepartments,
+  enrichEmployees,
+  filterEmployees,
+  generateIndividualPdf,
+  generateSummaryPdf,
+  runInBatches,
+} from "./reports.mjs";
+
+const actions = new Set([
+  "admin.overview",
+  "admin.report",
+  "admin.addEmployee",
+  "admin.addEmployeeProfile",
+  "admin.updateEmployee",
+  "admin.authorizeRetest",
+  "admin.setDuration",
+  "admin.setAccessSettings",
+  "admin.setExamCode",
+  "admin.generateExamCode",
+  "admin.regenerateExamCode",
+  "admin.revokeExamCode",
+  "admin.addQuestion",
+  "admin.editQuestion",
+  "admin.removeQuestion",
+  "admin.review",
+]);
+const employeeActions = new Set([
+  "exam.login",
+  "exam.logout",
+  "exam.status",
+  "exam.start",
+  "exam.answer",
+  "exam.flag",
+  "exam.submit",
+  "exam.logEvent",
+]);
+const paths = new Set(["/api/portal", "/api/employee", "/api/reports/pdf"]);
+
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function generateCommonExamCode() {
+  let suffix = "";
+  for (let i = 0; i < 6; i++) {
+    suffix += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  }
+  return `JKJ-${suffix}`;
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function readJson(request) {
+  if (!request.headers["content-type"]?.startsWith("application/json")) {
+    throw new HttpError(415, "Use application/json.");
+  }
+  const reader = request.iterator({ destroyOnReturn: false });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of reader) {
+    size += chunk.length;
+    if (size > 16_384) {
+      request.resume();
+      throw new HttpError(413, "Request is too large.");
+    }
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpError(400, "Invalid JSON.");
+  }
+}
+
+async function callSupabaseRpc({ base, publishableKey, fetchImpl, endpoint, authorization, payload }) {
+  const upstream = await fetchImpl(new URL(`/rest/v1/rpc/${endpoint}`, base), {
+    method: "POST",
+    headers: {
+      apikey: publishableKey,
+      ...(authorization ? { Authorization: authorization } : {}),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(12_000),
+  });
+  const data = await upstream.json().catch(() => null);
+  if (!upstream.ok) {
+    if (data?.code === "PGRST202")
+      throw new HttpError(503, "The exam database is awaiting setup.");
+    if (
+      data?.code === `PT${upstream.status}` &&
+      upstream.status >= 400 &&
+      upstream.status < 500 &&
+      typeof data.message === "string"
+    ) {
+      throw new HttpError(upstream.status, data.message);
+    }
+    if (upstream.status === 401)
+      throw new HttpError(401, "Your session has expired. Sign in again.");
+    if (upstream.status === 403) {
+      throw new HttpError(
+        403,
+        endpoint === "jkj_employee_portal"
+          ? "Employee access is unavailable."
+          : "Administrator access is required.",
+      );
+    }
+    if (upstream.status === 429) {
+      throw new HttpError(429, "Too many requests. Wait a moment and try again.");
+    }
+    throw new HttpError(
+      upstream.status >= 500 ? 503 : 502,
+      "Supabase could not complete this request.",
+    );
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new HttpError(502, "Supabase returned an invalid assessment response.");
+  }
+  return data;
+}
+
+async function buildAdminReport({
+  base,
+  publishableKey,
+  fetchImpl,
+  authorization,
+  employeeDetails,
+  filters = {},
+  includeAnswers = false,
+}) {
+  const overview = await callSupabaseRpc({
+    base,
+    publishableKey,
+    fetchImpl,
+    endpoint: "jkj_portal",
+    authorization,
+    payload: { action: "admin.overview", payload: {} },
+  });
+
+  const allEmployees = enrichEmployees(
+    Array.isArray(overview.employees) ? overview.employees : [],
+    employeeDetails,
+  );
+  const filtered = filterEmployees(allEmployees, filters);
+  const totalQuestions = Array.isArray(overview.questions) ? overview.questions.length : 0;
+
+  const finishedRows = filtered.filter(
+    (entry) => entry.attemptId && (entry.status === "submitted" || entry.status === "expired"),
+  );
+
+  const reviewByAttemptId = new Map();
+  await runInBatches(finishedRows, 8, async (entry) => {
+    try {
+      const review = await callSupabaseRpc({
+        base,
+        publishableKey,
+        fetchImpl,
+        endpoint: "jkj_portal",
+        authorization,
+        payload: { action: "admin.review", payload: { id: entry.attemptId } },
+      });
+      reviewByAttemptId.set(entry.attemptId, review);
+    } catch {
+      // Keep report resilient even if a single attempt review fails.
+    }
+  });
+
+  const enrichedRows = filtered.map((entry) => {
+    const review = entry.attemptId ? reviewByAttemptId.get(entry.attemptId) : undefined;
+    const answeredCount = review ? Object.keys(review.answers ?? {}).length : null;
+    const rowTotalQuestions = review?.questions?.length ?? totalQuestions;
+    return {
+      ...entry,
+      answeredCount,
+      totalQuestions: rowTotalQuestions,
+      submittedAt: review?.submittedAt ?? null,
+      deadline: review?.deadline ?? null,
+      ...(includeAnswers && review ? { review } : {}),
+    };
+  });
+
+  const { summary, departments, departmentNames } = computeSummaryAndDepartments(enrichedRows);
+
+  return {
+    generatedAt: new Date().toISOString(),
+    durationMinutes: overview.durationMinutes,
+    totalQuestions,
+    filters: {
+      department: filters.department ?? "all",
+      status: filters.status ?? "all",
+      search: filters.search ?? "",
+    },
+    summary,
+    departments,
+    departmentNames,
+    employees: enrichedRows,
+  };
+}
+
+export function createApp({
+  supabaseUrl,
+  publishableKey,
+  origins,
+  employeeDetails = {},
+  fetchImpl = fetch,
+}) {
+  const base = new URL(supabaseUrl);
+  if (base.protocol !== "https:" || !publishableKey?.startsWith("sb_publishable_")) {
+    throw new Error("Configure an HTTPS SUPABASE_URL and a SUPABASE_PUBLISHABLE_KEY.");
+  }
+  const loginBuckets = new Map();
+  const RATE_WINDOW_MS = 15 * 60 * 1000;
+  const MAX_FAILS_PER_CLIENT_ID = 6;
+  const MAX_FAILS_PER_IP = 250;
+
+  function getClientIp(request) {
+    const forwarded = request.headers["x-forwarded-for"];
+    if (typeof forwarded === "string" && forwarded.trim()) {
+      return forwarded.split(",")[0].trim();
+    }
+    return request.socket?.remoteAddress ?? "unknown";
+  }
+
+  function checkRateLimit(key, maxCount, now) {
+    const entry = loginBuckets.get(key);
+    if (!entry) return;
+    if (now - entry.windowStart >= RATE_WINDOW_MS) {
+      loginBuckets.delete(key);
+      return;
+    }
+    if (entry.count >= maxCount) {
+      throw new HttpError(
+        429,
+        "Too many failed login attempts. Please wait 15 minutes and try again.",
+      );
+    }
+  }
+
+  function recordFailure(key, now) {
+    const entry = loginBuckets.get(key);
+    if (!entry || now - entry.windowStart >= RATE_WINDOW_MS) {
+      loginBuckets.set(key, { windowStart: now, count: 1 });
+      return;
+    }
+    entry.count += 1;
+  }
+
+  return createServer(async (request, response) => {
+    const origin = request.headers.origin;
+    response.setHeader("Vary", "Origin");
+    response.setHeader("Cache-Control", "no-store");
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    if (origin && origins.includes(origin)) {
+      response.setHeader("Access-Control-Allow-Origin", origin);
+      response.setHeader("Access-Control-Expose-Headers", "Content-Disposition");
+    }
+    const send = (status, body) => {
+      response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      response.end(JSON.stringify(body));
+    };
+    try {
+      if (origin && !origins.includes(origin)) throw new HttpError(403, "Origin is not allowed.");
+      if (request.method === "OPTIONS" && paths.has(request.url)) {
+        response
+          .writeHead(204, {
+            "Access-Control-Allow-Methods": "POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Expose-Headers": "Content-Disposition",
+          })
+          .end();
+        return;
+      }
+      if (request.method === "GET" && request.url === "/health") {
+        const upstream = await fetchImpl(new URL("/auth/v1/health", base), {
+          headers: { apikey: publishableKey },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!upstream.ok) throw new HttpError(503, "Supabase is unavailable.");
+        send(200, { ok: true, supabaseAuth: "reachable" });
+        return;
+      }
+      if (request.method !== "POST" || !paths.has(request.url)) {
+        throw new HttpError(404, "Endpoint not found.");
+      }
+
+      const authorization = request.headers.authorization;
+      const employee = request.url === "/api/employee";
+      const pdfReport = request.url === "/api/reports/pdf";
+
+      if (
+        !employee &&
+        (!authorization ||
+          !/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(authorization))
+      ) {
+        throw new HttpError(401, "Sign in to continue.");
+      }
+
+      const body = await readJson(request);
+
+      if (pdfReport) {
+        const type = body?.type === "individual" ? "individual" : "summary";
+        if (type === "individual") {
+          const attemptId = typeof body?.attemptId === "string" ? body.attemptId.trim() : "";
+          if (!attemptId) {
+            throw new HttpError(400, "Select a submitted attempt to export.");
+          }
+          const [overview, review] = await Promise.all([
+            callSupabaseRpc({
+              base,
+              publishableKey,
+              fetchImpl,
+              endpoint: "jkj_portal",
+              authorization,
+              payload: { action: "admin.overview", payload: {} },
+            }),
+            callSupabaseRpc({
+              base,
+              publishableKey,
+              fetchImpl,
+              endpoint: "jkj_portal",
+              authorization,
+              payload: { action: "admin.review", payload: { id: attemptId } },
+            }),
+          ]);
+          const enriched = enrichEmployees(
+            Array.isArray(overview.employees) ? overview.employees : [],
+            employeeDetails,
+          );
+          const matchedEmployee = enriched.find((item) => item.attemptId === attemptId) ?? null;
+          const pdfBuffer = await generateIndividualPdf({
+            employee: matchedEmployee,
+            review,
+            generatedAt: new Date().toISOString(),
+          });
+          const slug = (review.employee || "candidate")
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-|-$/g, "");
+          response.writeHead(200, {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": `attachment; filename="assessment-${slug || "candidate"}.pdf"`,
+            "Content-Length": String(pdfBuffer.length),
+          });
+          response.end(pdfBuffer);
+          return;
+        }
+
+        const report = await buildAdminReport({
+          base,
+          publishableKey,
+          fetchImpl,
+          authorization,
+          employeeDetails,
+          filters: {
+            department: body?.department,
+            status: body?.status,
+            search: body?.search,
+          },
+          includeAnswers: false,
+        });
+        const pdfBuffer = await generateSummaryPdf(report);
+        const deptSlug =
+          body?.department && body.department !== "all"
+            ? `-${String(body.department)
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, "-")
+                .replace(/^-|-$/g, "")}`
+            : "";
+        response.writeHead(200, {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": `attachment; filename="assessment-report${deptSlug}.pdf"`,
+          "Content-Length": String(pdfBuffer.length),
+        });
+        response.end(pdfBuffer);
+        return;
+      }
+
+      if (
+        !body ||
+        !(employee ? employeeActions : actions).has(body.action) ||
+        !body.payload ||
+        typeof body.payload !== "object" ||
+        Array.isArray(body.payload)
+      ) {
+        throw new HttpError(400, "Invalid portal request.");
+      }
+
+      if (!employee && body.action === "admin.report") {
+        const report = await buildAdminReport({
+          base,
+          publishableKey,
+          fetchImpl,
+          authorization,
+          employeeDetails,
+          filters: body.payload,
+          includeAnswers: Boolean(body.payload.includeAnswers),
+        });
+        send(200, report);
+        return;
+      }
+
+      const token = authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+      if (employee && body.action !== "exam.login" && !token) {
+        throw new HttpError(401, "Sign in to continue.");
+      }
+
+      const now = Date.now();
+      const clientIp = getClientIp(request);
+      const loginEmpCode =
+        employee && body.action === "exam.login"
+          ? String(body.payload.employeeCode ?? body.payload.code ?? "")
+              .trim()
+              .toUpperCase()
+          : "";
+      const clientEmpRateKey = loginEmpCode ? `ipemp:${clientIp}:${loginEmpCode}` : "";
+      const clientIpRateKey = `ip:${clientIp}`;
+
+      if (employee && body.action === "exam.login") {
+        checkRateLimit(clientIpRateKey, MAX_FAILS_PER_IP, now);
+        if (clientEmpRateKey) {
+          checkRateLimit(clientEmpRateKey, MAX_FAILS_PER_CLIENT_ID, now);
+        }
+      }
+
+      let rpcAction = body.action;
+      let rpcPayload = body.payload;
+      let generatedCode = null;
+      if (!employee && (body.action === "admin.generateExamCode" || body.action === "admin.regenerateExamCode")) {
+        generatedCode = generateCommonExamCode();
+        rpcAction = "admin.setExamCode";
+        rpcPayload = { ...body.payload, examCode: generatedCode };
+      }
+
+      const endpoint = employee ? "jkj_employee_portal" : "jkj_portal";
+      const payload = employee
+        ? { action: rpcAction, payload: rpcPayload, session_token: token ?? null }
+        : { action: rpcAction, payload: rpcPayload };
+
+      const data = await callSupabaseRpc({
+        base,
+        publishableKey,
+        fetchImpl,
+        endpoint,
+        authorization: !employee ? authorization : undefined,
+        payload,
+      });
+
+      if (employee && body.action === "exam.login") {
+        if (data.ok === false && typeof data.status === "number") {
+          if (data.status === 401 || data.status === 403 || data.status === 429) {
+            recordFailure(clientIpRateKey, now);
+            if (clientEmpRateKey && data.status === 401) {
+              recordFailure(clientEmpRateKey, now);
+            }
+          }
+          throw new HttpError(data.status, data.error || "Invalid Employee ID or Common Exam Code.");
+        }
+        if (!data.token) {
+          recordFailure(clientIpRateKey, now);
+          if (clientEmpRateKey) recordFailure(clientEmpRateKey, now);
+          throw new HttpError(
+            401,
+            "Invalid Employee ID or Common Exam Code. Check your details and try again.",
+          );
+        }
+        if (clientEmpRateKey) loginBuckets.delete(clientEmpRateKey);
+      }
+
+      if (generatedCode) {
+        data.generatedCode = generatedCode;
+      }
+
+      if (!employee && body.action === "admin.overview" && Array.isArray(data.employees)) {
+        data.employees = enrichEmployees(data.employees, employeeDetails);
+        const { summary, departments, departmentNames } = computeSummaryAndDepartments(
+          data.employees,
+        );
+        data.summary = summary;
+        data.departments = departments;
+        data.departmentNames = departmentNames;
+      }
+      send(200, data);
+    } catch (error) {
+      if (error instanceof HttpError) send(error.status, { error: error.message });
+      else send(503, { error: "The assessment service is temporarily unavailable." });
+    }
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  let employeeDetails = {};
+  try {
+    employeeDetails = JSON.parse(
+      readFileSync(new URL("./employee-details.local.json", import.meta.url), "utf8"),
+    );
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const server = createApp({
+    employeeDetails,
+    supabaseUrl: process.env.SUPABASE_URL,
+    publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
+    origins: (process.env.FRONTEND_ORIGINS ?? "http://localhost:8082,http://127.0.0.1:8082")
+      .split(",")
+      .map((origin) => origin.trim()),
+  });
+  const port = Number(process.env.PORT ?? 8083);
+  server.listen(port, process.env.HOST ?? "127.0.0.1", () => {
+    console.log(`Assessment API listening on port ${port}`);
+  });
+}
