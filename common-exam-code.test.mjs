@@ -249,3 +249,51 @@ test("common exam code login, details confirmation, randomization, resume, secur
   assert.equal(expiredAttemptRes.ok, false);
   assert.equal(expiredAttemptRes.status, 409);
 });
+
+test("stores exam codes by version and returns them only in authenticated admin settings", async (t) => {
+  const { db, adminCall, empCall } = await createTestDb();
+  t.after(() => db.close());
+  const backLock = await readFile(new URL("exam-back-lock-upgrade.sql", import.meta.url), "utf8");
+  await db.exec(backLock);
+  // Supabase Vault is unavailable in PGlite. Mirror its create and read interface.
+  await db.exec(`
+    create schema vault;
+    create table vault.decrypted_secrets (id uuid default gen_random_uuid(), decrypted_secret text);
+    create function vault.create_secret(value text) returns uuid language sql as $$
+      insert into vault.decrypted_secrets (decrypted_secret) values (value) returning id
+    $$;
+  `);
+  await adminCall("admin.setExamCode", { examCode: "JKJ-BEFORE" });
+  const history = (
+    await readFile(new URL("exam-code-history-upgrade.sql", import.meta.url), "utf8")
+  ).replace("create extension if not exists supabase_vault with schema vault;", "");
+  await db.exec(history);
+  await db.exec(history);
+  assert.equal((await adminCall("admin.overview", { includeExamCodes: true })).accessSettings.savedExamCode, null);
+  await adminCall("admin.setExamCode", { examCode: "jkj-first" });
+  await adminCall("admin.setAccessSettings", { examCode: "jkj-second", durationMinutes: 60 });
+  const overview = await adminCall("admin.overview");
+  assert.equal(overview.accessSettings.savedExamCode, undefined);
+  assert.ok(overview.activityLogs.every((log) => !log.savedExamCode));
+  const settings = await adminCall("admin.overview", { includeExamCodes: true });
+  assert.equal(settings.accessSettings.savedExamCode, "JKJ-SECOND");
+  assert.deepEqual(
+    settings.activityLogs.filter((log) => log.eventType === "code_updated").map((log) => log.savedExamCode),
+    ["JKJ-SECOND", "JKJ-FIRST", undefined],
+  );
+  await assert.rejects(
+    adminCall("admin.overview", { includeExamCodes: true }, "00000000-0000-0000-0000-000000000002"),
+    { code: "PT403" },
+  );
+  await assert.rejects(db.transaction(async (tx) => {
+    await tx.exec("set local role anon");
+    await tx.query("select public.jkj_portal('admin.overview', '{\"includeExamCodes\":true}')");
+  }), { code: "42501" });
+  const login = await empCall("exam.login", { employeeCode: "1045", examCode: "JKJ-SECOND" });
+  assert.equal(typeof login.token, "string");
+  assert.equal(login.savedExamCode, undefined);
+  await adminCall("admin.revokeExamCode");
+  const revoked = await adminCall("admin.overview", { includeExamCodes: true });
+  assert.equal(revoked.accessSettings.savedExamCode, null);
+  assert.ok(revoked.activityLogs.some((log) => log.savedExamCode === "JKJ-SECOND"));
+});

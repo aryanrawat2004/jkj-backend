@@ -29,4 +29,6 @@ Run [common-exam-code-upgrade.sql](common-exam-code-upgrade.sql) in the project'
 
 Run [exam-back-lock-upgrade.sql](exam-back-lock-upgrade.sql) next. It enables the browser Back interruption flow, retains saved answers without submitting, and lets admins restore access to the same attempt. If the common code upgrade is rerun, apply the Back lock upgrade again afterward.
 
-Apply the common exam code upgrade last if you rerun setup.sql or admin-workspace.sql, since both define older RPC versions. Run `npm test` to verify the Node API and the local Postgres flow.
+Run [exam-code-history-upgrade.sql](exam-code-history-upgrade.sql) after the Back lock upgrade. Newly saved codes are stored in Supabase Vault and are visible from signed-in Admin Exam settings. Older versions stay masked. To store the existing active code, enter the same code and select Save Code.
+
+If you reinstall an older setup script, reapply the common exam code, Back lock, and code history upgrades in that order. Run `npm test` to verify the Node API and the local Postgres flow.
