@@ -289,9 +289,32 @@ test("stores exam codes by version and returns them only in authenticated admin 
     await tx.exec("set local role anon");
     await tx.query("select public.jkj_portal('admin.overview', '{\"includeExamCodes\":true}')");
   }), { code: "42501" });
+  const solutionsUpgrade = (
+    await readFile(new URL("exam-question-solutions-upgrade.sql", import.meta.url), "utf8")
+  ).replace("create extension if not exists supabase_vault with schema vault;", "");
+  await db.exec(solutionsUpgrade);
+  await db.exec(solutionsUpgrade);
+  assert.equal((await adminCall("admin.overview", { includeExamCodes: true })).accessSettings.savedExamCode, "JKJ-SECOND");
+  const question = {
+    english: "Fixture solution question?",
+    options: ["One", "Two", "Three", "Four"].map((english) => ({ english })),
+  };
+  await assert.rejects(adminCall("admin.addQuestion", { ...question, correctOption: 4 }), { code: "PT400" });
+  await adminCall("admin.addQuestion", { ...question, correctOption: 0, explanation: "Fixture explanation" });
+  const saved = (await adminCall("admin.overview")).questions.find((entry) => entry.english === question.english);
+  assert.deepEqual([saved.correctOption, saved.explanation], [0, "Fixture explanation"]);
+  await adminCall("admin.editQuestion", { ...question, id: saved.id, correctOption: 3, explanation: "Edited explanation" });
+  const edited = (await adminCall("admin.overview")).questions.find((entry) => entry.id === saved.id);
+  assert.deepEqual([edited.correctOption, edited.explanation], [3, "Edited explanation"]);
   const login = await empCall("exam.login", { employeeCode: "1045", examCode: "JKJ-SECOND" });
   assert.equal(typeof login.token, "string");
   assert.equal(login.savedExamCode, undefined);
+  const exam = await empCall("exam.start", { confirmed: true }, login.token);
+  assert.equal(exam.attempt.questions.length, 76);
+  assert.ok(exam.attempt.questions.every((entry) => !("correctOption" in entry) && !("explanation" in entry)));
+  await adminCall("admin.editQuestion", { ...question, id: saved.id, correctOption: null, explanation: "" });
+  const cleared = (await adminCall("admin.overview")).questions.find((entry) => entry.id === saved.id);
+  assert.deepEqual([cleared.correctOption, cleared.explanation], [null, null]);
   await adminCall("admin.revokeExamCode");
   const revoked = await adminCall("admin.overview", { includeExamCodes: true });
   assert.equal(revoked.accessSettings.savedExamCode, null);

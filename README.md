@@ -31,4 +31,6 @@ Run [exam-back-lock-upgrade.sql](exam-back-lock-upgrade.sql) next. It enables th
 
 Run [exam-code-history-upgrade.sql](exam-code-history-upgrade.sql) after the Back lock upgrade. Newly saved codes are stored in Supabase Vault and are visible from signed-in Admin Exam settings. Older versions stay masked. To store the existing active code, enter the same code and select Save Code.
 
-If you reinstall an older setup script, reapply the common exam code, Back lock, and code history upgrades in that order. Run `npm test` to verify the Node API and the local Postgres flow.
+Run [exam-question-solutions-upgrade.sql](exam-question-solutions-upgrade.sql) after the Back lock upgrade. It includes encrypted exam code history and enables correct options and explanations in the admin question bank. Employee exam responses continue to contain only the question and answer choices.
+
+If you reinstall an older setup script, reapply the common exam code, Back lock, and question solutions upgrades in that order. Run `npm test` to verify the Node API and the local Postgres flow.
