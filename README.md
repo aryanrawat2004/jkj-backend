@@ -33,4 +33,6 @@ Run [exam-code-history-upgrade.sql](exam-code-history-upgrade.sql) after the Bac
 
 Run [exam-question-solutions-upgrade.sql](exam-question-solutions-upgrade.sql) after the Back lock upgrade. It includes encrypted exam code history and enables correct options and explanations in the admin question bank. Employee exam responses continue to contain only the question and answer choices.
 
-If you reinstall an older setup script, reapply the common exam code, Back lock, and question solutions upgrades in that order. Run `npm test` to verify the Node API and the local Postgres flow.
+Run [exam-code-list-upgrade.sql](exam-code-list-upgrade.sql) after the question solutions upgrade to show all saved code versions in Exam settings, including entries outside the recent activity log.
+
+If you reinstall an older setup script, reapply the common exam code, Back lock, question solutions, and exam code list upgrades in that order. Run `npm test` to verify the Node API and the local Postgres flow.

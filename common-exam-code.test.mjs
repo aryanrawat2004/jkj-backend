@@ -258,7 +258,7 @@ test("stores exam codes by version and returns them only in authenticated admin 
   // Supabase Vault is unavailable in PGlite. Mirror its create and read interface.
   await db.exec(`
     create schema vault;
-    create table vault.decrypted_secrets (id uuid default gen_random_uuid(), decrypted_secret text);
+    create table vault.decrypted_secrets (id uuid default gen_random_uuid(), decrypted_secret text, created_at timestamptz default clock_timestamp());
     create function vault.create_secret(value text) returns uuid language sql as $$
       insert into vault.decrypted_secrets (decrypted_secret) values (value) returning id
     $$;
@@ -309,6 +309,21 @@ test("stores exam codes by version and returns them only in authenticated admin 
   const login = await empCall("exam.login", { employeeCode: "1045", examCode: "JKJ-SECOND" });
   assert.equal(typeof login.token, "string");
   assert.equal(login.savedExamCode, undefined);
+  const codeListUpgrade = await readFile(new URL("exam-code-list-upgrade.sql", import.meta.url), "utf8");
+  await db.exec(codeListUpgrade);
+  await db.exec(codeListUpgrade);
+  await db.exec(`
+    insert into jkj_private.exam_activity_logs (event_type)
+    select 'monitor_tab_hidden' from generate_series(1, 55);
+  `);
+  const olderCodes = await adminCall("admin.overview", { includeExamCodes: true });
+  assert.equal(olderCodes.activityLogs.some((entry) => entry.eventType === "code_updated"), false);
+  assert.deepEqual(
+    olderCodes.examCodeHistory.map((entry) => entry.savedExamCode),
+    ["JKJ-SECOND", "JKJ-FIRST", null],
+  );
+  assert.equal((await adminCall("admin.overview")).examCodeHistory, undefined);
+  assert.equal(olderCodes.questionSolutions, true);
   const exam = await empCall("exam.start", { confirmed: true }, login.token);
   assert.equal(exam.attempt.questions.length, 76);
   assert.ok(exam.attempt.questions.every((entry) => !("correctOption" in entry) && !("explanation" in entry)));
@@ -318,5 +333,5 @@ test("stores exam codes by version and returns them only in authenticated admin 
   await adminCall("admin.revokeExamCode");
   const revoked = await adminCall("admin.overview", { includeExamCodes: true });
   assert.equal(revoked.accessSettings.savedExamCode, null);
-  assert.ok(revoked.activityLogs.some((log) => log.savedExamCode === "JKJ-SECOND"));
+  assert.ok(revoked.examCodeHistory.some((log) => log.savedExamCode === "JKJ-SECOND"));
 });
