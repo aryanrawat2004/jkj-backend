@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { once } from "node:events";
+import { createApp } from "./server.mjs";
 import { PGlite } from "@electric-sql/pglite";
 
 async function createTestDb() {
@@ -334,4 +336,69 @@ test("stores exam codes by version and returns them only in authenticated admin 
   const revoked = await adminCall("admin.overview", { includeExamCodes: true });
   assert.equal(revoked.accessSettings.savedExamCode, null);
   assert.ok(revoked.examCodeHistory.some((log) => log.savedExamCode === "JKJ-SECOND"));
+});
+
+test("229 simultaneous employee sessions log in, save, and submit through the API", async (t) => {
+  const { db, adminCall, empCall } = await createTestDb();
+  t.after(() => db.close());
+  await db.exec(await readFile(new URL("exam-back-lock-upgrade.sql", import.meta.url), "utf8"));
+  const employeeCount = 229;
+  const examCode = "JKJ-LOAD-TEST";
+  await db.exec(`
+    insert into jkj_private.employees (employee_code, name)
+    select 'LOAD-' || n, 'Load fixture ' || n from generate_series(1, 229) as n;
+  `);
+  await adminCall("admin.setAccessSettings", { examCode, accessEnabled: true });
+  const server = createApp({
+    supabaseUrl: "https://example.supabase.co",
+    publishableKey: "sb_publishable_test",
+    origins: ["http://localhost:8082"],
+    fetchImpl: async (_url, request) => {
+      const { action, payload, session_token } = JSON.parse(request.body);
+      return Response.json(await empCall(action, payload, session_token));
+    },
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+  assert.deepEqual(await (await fetch(base + "/ready")).json(), { ok: true });
+  const request = async (action, payload = {}, token) => {
+    const response = await fetch(base + "/api/employee", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "http://localhost:8082",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ action, payload }),
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200, `${action}: ${data.error ?? "unexpected response"}`);
+    return data;
+  };
+  const concurrent = (fn) => Promise.all(Array.from({ length: employeeCount }, (_, index) => fn(index)));
+  const logins = await concurrent((index) => request("exam.login", {
+    employeeCode: `LOAD-${index + 1}`,
+    examCode,
+  }));
+  assert.equal(new Set(logins.map(({ token }) => token)).size, employeeCount);
+  const exams = await concurrent((index) => request("exam.start", { confirmed: true }, logins[index].token));
+  const answers = await concurrent((index) => request("exam.answer", {
+    questionId: exams[index].attempt.questions[0].id,
+    option: 0,
+    compact: true,
+  }, logins[index].token));
+  assert.ok(answers.every(({ attempt }) => !attempt.questions && Object.values(attempt.answers)[0] === 0));
+  const submissions = await concurrent((index) => request("exam.submit", { compact: true }, logins[index].token));
+  assert.ok(submissions.every(({ attempt }) => attempt.status === "submitted"));
+  assert.equal(
+    (await request("exam.submit", { compact: true }, logins[0].token)).attempt.status,
+    "submitted",
+  );
+  const stored = (await db.query(`
+    select count(*)::int as count from jkj_private.attempts
+    where submitted_at is not null and answers <> '{}'::jsonb
+  `)).rows[0];
+  assert.equal(stored.count, employeeCount);
 });

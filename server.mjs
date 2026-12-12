@@ -298,9 +298,14 @@ export function createApp({
           .writeHead(204, {
             "Access-Control-Allow-Methods": "POST, OPTIONS",
             "Access-Control-Allow-Headers": "Authorization, Content-Type",
+            "Access-Control-Max-Age": "600",
             "Access-Control-Expose-Headers": "Content-Disposition",
           })
           .end();
+        return;
+      }
+      if (request.method === "GET" && request.url === "/ready") {
+        send(200, { ok: true });
         return;
       }
       if (request.method === "GET" && request.url === "/health") {
@@ -520,6 +525,12 @@ export function createApp({
         data.summary = summary;
         data.departments = departments;
         data.departmentNames = departmentNames;
+      }
+      if (
+        employee && body.payload.compact === true && data.attempt &&
+        ["exam.answer", "exam.flag", "exam.submit"].includes(body.action)
+      ) {
+        delete data.attempt.questions;
       }
       send(200, data);
     } catch (error) {
