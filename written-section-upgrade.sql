@@ -27,7 +27,11 @@ alter table jkj_private.attempts
   add column if not exists written_questions jsonb,
   add column if not exists written_duration_minutes integer,
   add column if not exists written_started_at timestamptz,
-  add column if not exists written_uploads jsonb not null default '{}';
+  add column if not exists written_uploads jsonb not null default '{}',
+  add column if not exists written_answer_sheet boolean;
+
+-- Existing attempts keep their original per-question upload workflow.
+alter table jkj_private.attempts alter column written_answer_sheet set default true;
 
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('jkj-written-answers', 'jkj-written-answers', false, 800000, array['image/jpeg'])
@@ -210,6 +214,13 @@ begin
       end if;
       if attempt.submitted_at is null and attempt.deadline > clock_timestamp() and attempt.back_locked_at is null then
         raise sqlstate 'PT409' using message = 'This examination is still in progress.';
+      end if;
+      if attempt.written_answer_sheet is true and attempt.written_questions is not null then
+        return jsonb_build_object('answers', coalesce((
+          select jsonb_agg(jsonb_build_object('question', 'Answer sheet · Page ' || (page.key::int + 1),
+            'path', page.value) order by page.key::int)
+          from jsonb_each_text(attempt.written_uploads) as page(key, value)
+        ), '[]'::jsonb));
       end if;
       return jsonb_build_object('answers', coalesce((
         select jsonb_agg(jsonb_build_object(
@@ -668,7 +679,11 @@ begin
         or current_time_at_server >= attempt.deadline then
         raise sqlstate 'PT409' using message = 'Section B is closed or has not started.';
       end if;
-      if written_index >= jsonb_array_length(attempt.written_questions) then
+      if attempt.written_answer_sheet is true then
+        if written_index >= 3 or (written_index > 0 and not (attempt.written_uploads ? (written_index - 1)::text)) then
+          raise sqlstate 'PT400' using message = 'Upload answer sheet pages in order, up to three pages.';
+        end if;
+      elsif written_index >= jsonb_array_length(attempt.written_questions) then
         raise sqlstate 'PT400' using message = 'Choose a valid written question.';
       end if;
       photo_path := attempt.id::text || '/' || written_index || '.jpg';
@@ -689,7 +704,11 @@ begin
         raise sqlstate 'PT409' using message = 'Complete Section A first.';
       end if;
       if attempt.submitted_at is null and current_time_at_server < attempt.deadline then
-        if exists (
+        if attempt.written_answer_sheet is true then
+          if not (attempt.written_uploads ? '0') then
+            raise sqlstate 'PT409' using message = 'Upload at least one answer sheet page before submitting.';
+          end if;
+        elsif exists (
           select 1 from generate_series(0, jsonb_array_length(attempt.written_questions) - 1) as q(index)
           where not (attempt.written_uploads ? index::text)
         ) then
@@ -747,6 +766,7 @@ begin
       'deadline', attempt.deadline,
       'written', case when attempt.written_questions is not null then jsonb_build_object(
         'started', attempt.written_started_at is not null,
+        'answerSheet', attempt.written_answer_sheet is true,
         'questions', case when attempt.written_started_at is not null then (
           select coalesce(jsonb_agg(coalesce(prompt->>'english', prompt #>> '{}') order by position), '[]'::jsonb)
           from jsonb_array_elements(attempt.written_questions) with ordinality as q(prompt, position)

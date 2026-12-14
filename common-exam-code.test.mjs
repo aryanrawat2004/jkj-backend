@@ -446,11 +446,13 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   await adminWritten("admin.saveWrittenSettings", { enabled: true, questions, durationMinutes: 20 });
   assert.equal((await empCall("exam.submit", {}, legacy)).attempt.status, "submitted");
 
+  await db.exec("alter table jkj_private.attempts alter column written_answer_sheet drop default");
   const token = await signIn("378");
   const started = await empCall("exam.start", { confirmed: true }, token);
+  await db.exec("alter table jkj_private.attempts alter column written_answer_sheet set default true");
   assert.equal(started.attempt.questions.length, 50);
   assert.equal(Date.parse(started.attempt.deadline) - Date.parse(started.attempt.startedAt), 1_800_000);
-  assert.deepEqual(started.attempt.written, { started: false, questions: [], localizedQuestions: [], savedQuestions: [] });
+  assert.deepEqual(started.attempt.written, { started: false, answerSheet: false, questions: [], localizedQuestions: [], savedQuestions: [] });
   assert.equal(started.writtenQuestionCount, questions.length);
   assert.equal(started.writtenDurationMinutes, 20);
   await assert.rejects(empCall("exam.writtenUploadSlot", { questionIndex: 0 }, token), { code: "PT409" });
@@ -569,11 +571,12 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   assert.deepEqual((await empCall("exam.status", {}, writtenOnlyToken)).attempt.written.questions, expandedQuestions);
 });
 
-test("103 simultaneous hybrid exams save five photos each and submit", async (t) => {
+test("103 simultaneous hybrid exams save two answer sheet pages each and submit", async (t) => {
   const { db, adminCall, empCall } = await createTestDb();
   t.after(() => db.close());
   const employeeCount = 103;
   const writtenCount = 5;
+  const pageCount = 2;
   const examCode = "JKJ-HYBRID-LOAD";
   await db.exec(`
     create schema storage;
@@ -657,9 +660,9 @@ test("103 simultaneous hybrid exams save five photos each and submit", async (t)
     questionId: exams[index].attempt.questions[0].id, option: 0, compact: true,
   }, logins[index].token));
   const transitioned = await all((index) => request("exam.submit", { compact: true }, logins[index].token));
-  assert.ok(transitioned.every((exam) => exam.attempt.written.started && exam.attempt.written.questions.length === writtenCount));
+  assert.ok(transitioned.every((exam) => exam.attempt.written.started && exam.attempt.written.answerSheet && exam.attempt.written.questions.length === writtenCount));
 
-  for (let questionIndex = 0; questionIndex < writtenCount; questionIndex++) {
+  for (let questionIndex = 0; questionIndex < pageCount; questionIndex++) {
     const uploaded = await all((index) => request("exam.writtenUpload", { questionIndex, photo }, logins[index].token));
     assert.ok(uploaded.every(({ attempt }) => attempt.written.savedQuestions.length === questionIndex + 1));
   }
@@ -670,7 +673,7 @@ test("103 simultaneous hybrid exams save five photos each and submit", async (t)
     select (select count(*)::int from storage.objects) as photos,
            (select count(*)::int from jkj_private.attempts
              where submitted_at is not null and answers <> '{}'::jsonb
-               and (select count(*) from jsonb_object_keys(written_uploads)) = ${writtenCount}) as submissions
+               and (select count(*) from jsonb_object_keys(written_uploads)) = ${pageCount}) as submissions
   `);
-  assert.deepEqual(totals.rows[0], { photos: employeeCount * writtenCount, submissions: employeeCount });
+  assert.deepEqual(totals.rows[0], { photos: employeeCount * pageCount, submissions: employeeCount });
 });
