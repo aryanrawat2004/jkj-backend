@@ -402,3 +402,92 @@ test("229 simultaneous employee sessions log in, save, and submit through the AP
   `)).rows[0];
   assert.equal(stored.count, employeeCount);
 });
+
+test("written sections snapshot settings, lock MCQs and retain uploaded photos", async (t) => {
+  const { db, adminCall, empCall } = await createTestDb();
+  t.after(() => db.close());
+  await db.exec(`
+    create schema storage;
+    create table storage.buckets (
+      id text primary key, name text, public boolean, file_size_limit integer, allowed_mime_types text[]
+    );
+    create table storage.objects (bucket_id text, name text, primary key (bucket_id, name));
+    insert into auth.users values ('00000000-0000-0000-0000-000000000002', 'employee@example.com', now());
+  `);
+  for (const file of ["exam-back-lock-upgrade.sql", "written-section-upgrade.sql", "written-section-upgrade.sql"]) {
+    await db.exec(await readFile(new URL(file, import.meta.url), "utf8"));
+  }
+  const adminWritten = async (action, payload = {}, viewer = "00000000-0000-0000-0000-000000000001") =>
+    db.transaction(async (tx) => {
+      await tx.exec("set local role authenticated");
+      await tx.query("select set_config('request.jwt.claim.sub', $1, true)", [viewer]);
+      return (await tx.query("select public.jkj_admin_written($1, $2) as data", [
+        action, JSON.stringify(payload),
+      ])).rows[0].data;
+    });
+  await adminCall("admin.setAccessSettings", { examCode: "JKJ-8K4P2X", accessEnabled: true });
+  assert.equal((await adminWritten("admin.writtenSettings")).enabled, false);
+  await assert.rejects(adminWritten("admin.writtenSettings", {}, "00000000-0000-0000-0000-000000000002"), {
+    code: "PT403",
+  });
+
+  const signIn = async (employeeCode) => {
+    const { token } = await empCall("exam.login", { employeeCode, examCode: "JKJ-8K4P2X" });
+    return token;
+  };
+  const legacy = await signIn("1045");
+  await empCall("exam.start", { confirmed: true }, legacy);
+  const questions = ["First", "Second", "Third", "Fourth", "Fifth"];
+  await adminWritten("admin.saveWrittenSettings", { enabled: true, questions, durationMinutes: 20 });
+  assert.equal((await empCall("exam.submit", {}, legacy)).attempt.status, "submitted");
+
+  const token = await signIn("378");
+  const started = await empCall("exam.start", { confirmed: true }, token);
+  assert.equal(started.attempt.questions.length, 50);
+  assert.equal(Date.parse(started.attempt.deadline) - Date.parse(started.attempt.startedAt), 1_800_000);
+  assert.deepEqual(started.attempt.written, { started: false, questions: [], savedQuestions: [] });
+  assert.equal(started.writtenDurationMinutes, 20);
+  await assert.rejects(empCall("exam.writtenUploadSlot", { questionIndex: 0 }, token), { code: "PT409" });
+  await adminWritten("admin.saveWrittenSettings", { enabled: true, questions: ["New", ...questions.slice(1)], durationMinutes: 15 });
+
+  const questionId = started.attempt.questions[0].id;
+  await empCall("exam.answer", { questionId, option: 0 }, token);
+  const written = await empCall("exam.submit", {}, token);
+  assert.equal(Date.parse(written.attempt.deadline) - Date.parse(written.serverTime), 1_200_000);
+  assert.deepEqual(written.attempt.written.questions, questions);
+  assert.equal((await empCall("exam.submit", {}, token)).attempt.deadline, written.attempt.deadline);
+  const unchanged = await empCall("exam.answer", { questionId, option: 1 }, token);
+  assert.equal(unchanged.attempt.answers[questionId], 0);
+  await assert.rejects(empCall("exam.writtenSubmit", {}, token), { code: "PT409" });
+  await assert.rejects(empCall("exam.writtenSave", { questionIndex: 0 }, token), { code: "PT409" });
+
+  let attemptId;
+  for (let questionIndex = 0; questionIndex < 5; questionIndex++) {
+    const { path } = await empCall("exam.writtenUploadSlot", { questionIndex }, token);
+    attemptId = path.split("/")[0];
+    await db.query("insert into storage.objects values ('jkj-written-answers', $1)", [path]);
+    const saved = await empCall("exam.writtenSave", { questionIndex }, token);
+    assert.ok(saved.attempt.written.savedQuestions.includes(questionIndex));
+  }
+  const resumed = await empCall("exam.status", {}, token);
+  assert.deepEqual(resumed.attempt.written.savedQuestions, [0, 1, 2, 3, 4]);
+  assert.equal((await empCall("exam.writtenSubmit", {}, token)).attempt.status, "submitted");
+  assert.equal((await empCall("exam.writtenSubmit", {}, token)).attempt.status, "submitted");
+  const { answers: review } = await adminWritten("admin.writtenReview", { id: attemptId });
+  assert.deepEqual(review.map(({ question }) => question), questions);
+  assert.equal(review[4].path, attemptId + "/4.jpg");
+
+  const remainingToken = await signIn("1004");
+  await empCall("exam.start", { confirmed: true }, remainingToken);
+  const expire = () => db.exec(`
+    update jkj_private.attempts set deadline = clock_timestamp() - interval '1 second'
+    where employee_id = (select id from jkj_private.employees where employee_code = '1004')
+  `);
+  await expire();
+  const automatic = await empCall("exam.status", {}, remainingToken);
+  assert.equal(automatic.attempt.written.started, true);
+  assert.equal(automatic.attempt.status, "in_progress");
+  await expire();
+  assert.equal((await empCall("exam.status", {}, remainingToken)).attempt.status, "expired");
+  await assert.rejects(empCall("exam.writtenSave", { questionIndex: 0 }, remainingToken), { code: "PT409" });
+});

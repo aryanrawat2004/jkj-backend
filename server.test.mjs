@@ -261,3 +261,62 @@ test("server generates secure common exam codes, forwards login errors, and rate
   });
   assert.equal(lockedRes.status, 429);
 });
+
+test("written photo route sends only JPEG bytes to private storage and resumes duplicate uploads", async (t) => {
+  const token = "a".repeat(64);
+  const path = "f0000000-0000-0000-0000-000000000001/0.jpg";
+  const photo = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
+  const calls = [];
+  const server = createApp({
+    supabaseUrl: "https://example.supabase.co",
+    publishableKey: "sb_publishable_test",
+    storageSecretKey: "sb_secret_test",
+    origins: [],
+    fetchImpl: async (url, options) => {
+      calls.push(url.pathname);
+      if (url.pathname.startsWith("/storage/")) {
+        assert.equal(options.headers.apikey, "sb_secret_test");
+        if (url.pathname.includes("/sign/")) {
+          return Response.json({ signedURL: "/object/sign/jkj-written-answers/" + path + "?token=test" });
+        }
+        assert.deepEqual(options.body, photo);
+        return Response.json({ error: "Duplicate" }, { status: 400 });
+      }
+      const body = JSON.parse(options.body);
+      assert.equal(options.headers.apikey, "sb_publishable_test");
+      switch (body.action) {
+        case "exam.writtenUploadSlot":
+          assert.deepEqual(body.payload, { questionIndex: 0 });
+          assert.equal(body.session_token, token);
+          return Response.json({ path, saved: false });
+        case "exam.writtenSave":
+          return Response.json({ attempt: { questions: [], written: { savedQuestions: [0] } } });
+        case "admin.writtenReview":
+          assert.equal(url.pathname, "/rest/v1/rpc/jkj_admin_written");
+          assert.equal(options.headers.Authorization, "Bearer admin.jwt.fixture");
+          return Response.json({ answers: [{ question: "Prompt", path }] });
+      }
+    },
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const post = (route, credential, action, payload) =>
+    fetch(`http://127.0.0.1:${server.address().port}/api/${route}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${credential}` },
+      body: JSON.stringify({ action, payload }),
+    });
+  const payload = { questionIndex: 0, photo: photo.toString("base64") };
+  assert.equal((await post("employee/written-photo", "", "exam.writtenUpload", payload)).status, 401);
+  assert.equal(calls.length, 0);
+  const uploaded = await post("employee/written-photo", token, "exam.writtenUpload", payload);
+  assert.equal(uploaded.status, 200);
+  assert.deepEqual(await uploaded.json(), { attempt: { written: { savedQuestions: [0] } } });
+  const review = await post("portal", "admin.jwt.fixture", "admin.writtenReview", { id: "fixture" });
+  assert.equal(review.status, 200);
+  assert.deepEqual(await review.json(), [{
+    question: "Prompt",
+    url: "https://example.supabase.co/storage/v1/object/sign/jkj-written-answers/" + path + "?token=test",
+  }]);
+});

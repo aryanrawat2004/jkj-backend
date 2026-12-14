@@ -38,10 +38,20 @@ const employeeActions = new Set([
   "exam.answer",
   "exam.flag",
   "exam.submit",
+  "exam.writtenSubmit",
   "exam.leave",
   "exam.logEvent",
 ]);
-const paths = new Set(["/api/portal", "/api/employee", "/api/reports/pdf"]);
+const writtenPhotoPath = "/api/employee/written-photo";
+const photoBucket = "jkj-written-answers";
+const maxPhotoBytes = 800_000;
+const maxPhotoBase64 = Math.ceil(maxPhotoBytes / 3) * 4;
+const writtenAdminActions = new Set([
+  "admin.writtenSettings",
+  "admin.saveWrittenSettings",
+  "admin.writtenReview",
+]);
+const paths = new Set(["/api/portal", "/api/employee", "/api/reports/pdf", writtenPhotoPath]);
 const examAccessActions = new Set([
   "admin.setAccessSettings",
   "admin.setExamCode",
@@ -65,7 +75,7 @@ class HttpError extends Error {
   }
 }
 
-async function readJson(request) {
+async function readJson(request, limit = 16_384) {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     throw new HttpError(415, "Use application/json.");
   }
@@ -74,7 +84,7 @@ async function readJson(request) {
   let size = 0;
   for await (const chunk of reader) {
     size += chunk.length;
-    if (size > 16_384) {
+    if (size > limit) {
       request.resume();
       throw new HttpError(413, "Request is too large.");
     }
@@ -177,8 +187,7 @@ async function buildAdminReport({
   const totalQuestions = Array.isArray(overview.questions) ? overview.questions.length : 0;
 
   const finishedRows = filtered.filter(
-    (entry) =>
-      entry.attemptId && ["submitted", "expired", "not_submitted"].includes(entry.status),
+    (entry) => entry.attemptId && ["submitted", "expired", "not_submitted"].includes(entry.status),
   );
 
   const reviewByAttemptId = new Map();
@@ -233,6 +242,7 @@ async function buildAdminReport({
 export function createApp({
   supabaseUrl,
   publishableKey,
+  storageSecretKey,
   origins,
   employeeDetails = {},
   fetchImpl = fetch,
@@ -241,6 +251,7 @@ export function createApp({
   if (base.protocol !== "https:" || !publishableKey?.startsWith("sb_publishable_")) {
     throw new Error("Configure an HTTPS SUPABASE_URL and a SUPABASE_PUBLISHABLE_KEY.");
   }
+  const storageReady = Boolean(storageSecretKey?.startsWith("sb_secret_"));
   const loginBuckets = new Map();
   const RATE_WINDOW_MS = 15 * 60 * 1000;
   const MAX_FAILS_PER_CLIENT_ID = 6;
@@ -276,6 +287,91 @@ export function createApp({
       return;
     }
     entry.count += 1;
+  }
+
+  function storageRequest(path, body, contentType) {
+    if (!storageReady) throw new HttpError(503, "Private answer photo storage is not configured.");
+    return fetchImpl(new URL(`/storage/v1/object/${path}`, base), {
+      method: "POST",
+      headers: { apikey: storageSecretKey, "Content-Type": contentType },
+      body,
+      signal: AbortSignal.timeout(12_000),
+    });
+  }
+
+  async function uploadWrittenPhoto(payload, token) {
+    if (
+      !Number.isInteger(payload?.questionIndex) ||
+      payload.questionIndex < 0 ||
+      payload.questionIndex > 4 ||
+      typeof payload.photo !== "string" ||
+      payload.photo.length > maxPhotoBase64 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(payload.photo)
+    ) {
+      throw new HttpError(400, "Choose a valid question and JPEG answer photo.");
+    }
+    const photo = Buffer.from(payload.photo, "base64");
+    if (photo.length > maxPhotoBytes) throw new HttpError(413, "Answer photo is too large.");
+    if (
+      photo.length < 5 ||
+      photo[0] !== 0xff ||
+      photo[1] !== 0xd8 ||
+      photo[2] !== 0xff ||
+      photo.at(-2) !== 0xff ||
+      photo.at(-1) !== 0xd9
+    ) {
+      throw new HttpError(400, "Choose a JPEG answer photo.");
+    }
+
+    const call = (action) =>
+      callSupabaseRpc({
+        base,
+        publishableKey,
+        fetchImpl,
+        endpoint: "jkj_employee_portal",
+        payload: {
+          action,
+          payload: { questionIndex: payload.questionIndex },
+          session_token: token,
+        },
+      });
+    const { path, saved } = await call("exam.writtenUploadSlot");
+    if (!/^[0-9a-f-]{36}\/[0-4]\.jpg$/.test(path ?? "")) {
+      throw new HttpError(502, "No upload location was returned for this question.");
+    }
+    if (!saved) {
+      const upload = await storageRequest(`${photoBucket}/${path}`, photo, "image/jpeg");
+      if (!upload.ok && upload.status !== 409) {
+        const error = await upload.json().catch(() => null);
+        const duplicate =
+          upload.status === 400 &&
+          (error?.code === "ResourceAlreadyExists" || error?.error === "Duplicate");
+        if (!duplicate) throw new HttpError(503, "Could not upload the answer photo. Try again.");
+      }
+    }
+    return call("exam.writtenSave");
+  }
+
+  async function getWrittenPhotoLinks(answers) {
+    return Promise.all(
+      answers.map(async ({ question, path }) => {
+        if (!path) return { question, url: null };
+        const result = await storageRequest(
+          `sign/${photoBucket}/${path}`,
+          JSON.stringify({ expiresIn: 300 }),
+          "application/json",
+        );
+        if (!result.ok) throw new HttpError(503, "Could not open answer photos. Try again.");
+        const { signedURL } = await result.json();
+        if (
+          typeof signedURL !== "string" ||
+          !signedURL.startsWith(`/object/sign/${photoBucket}/`)
+        ) {
+          throw new HttpError(502, "No answer photo link was returned.");
+        }
+        return { question, url: new URL(`/storage/v1${signedURL}`, base).href };
+      }),
+    );
   }
 
   return createServer(async (request, response) => {
@@ -322,7 +418,8 @@ export function createApp({
       }
 
       const authorization = request.headers.authorization;
-      const employee = request.url === "/api/employee";
+      const writtenPhoto = request.url === writtenPhotoPath;
+      const employee = request.url === "/api/employee" || writtenPhoto;
       const pdfReport = request.url === "/api/reports/pdf";
 
       if (
@@ -333,6 +430,17 @@ export function createApp({
         throw new HttpError(401, "Sign in to continue.");
       }
 
+      if (writtenPhoto) {
+        const token = authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+        if (!token) throw new HttpError(401, "Sign in to continue.");
+        const body = await readJson(request, maxPhotoBase64 + 1024);
+        if (body?.action !== "exam.writtenUpload")
+          throw new HttpError(400, "Invalid upload request.");
+        const data = await uploadWrittenPhoto(body.payload, token);
+        if (data.attempt) delete data.attempt.questions;
+        send(200, data);
+        return;
+      }
       const body = await readJson(request);
 
       if (pdfReport) {
@@ -415,7 +523,9 @@ export function createApp({
 
       if (
         !body ||
-        !(employee ? employeeActions : actions).has(body.action) ||
+        !(employee
+          ? employeeActions.has(body.action)
+          : actions.has(body.action) || writtenAdminActions.has(body.action)) ||
         !body.payload ||
         typeof body.payload !== "object" ||
         Array.isArray(body.payload)
@@ -472,7 +582,22 @@ export function createApp({
         rpcPayload = { ...body.payload, examCode: generatedCode };
       }
 
-      const endpoint = employee ? "jkj_employee_portal" : "jkj_portal";
+      const writtenAdmin = !employee && writtenAdminActions.has(rpcAction);
+      if (
+        rpcAction === "admin.saveWrittenSettings" &&
+        rpcPayload.enabled === true &&
+        !storageReady
+      ) {
+        throw new HttpError(
+          503,
+          "Configure private answer photo storage before enabling Section B.",
+        );
+      }
+      const endpoint = employee
+        ? "jkj_employee_portal"
+        : writtenAdmin
+          ? "jkj_admin_written"
+          : "jkj_portal";
       const payload = employee
         ? { action: rpcAction, payload: rpcPayload, session_token: token ?? null }
         : { action: rpcAction, payload: rpcPayload };
@@ -510,6 +635,19 @@ export function createApp({
         if (clientEmpRateKey) loginBuckets.delete(clientEmpRateKey);
       }
 
+      if (writtenAdmin) {
+        send(
+          200,
+          rpcAction === "admin.writtenReview"
+            ? await getWrittenPhotoLinks(data.answers)
+            : {
+                ...data,
+                uploadsReady: storageReady,
+              },
+        );
+        return;
+      }
+
       if (generatedCode) {
         if (!Number.isInteger(data.examCodeVersion)) {
           throw new HttpError(502, "Supabase did not confirm that the exam code was saved.");
@@ -527,8 +665,10 @@ export function createApp({
         data.departmentNames = departmentNames;
       }
       if (
-        employee && body.payload.compact === true && data.attempt &&
-        ["exam.answer", "exam.flag", "exam.submit"].includes(body.action)
+        employee &&
+        body.payload.compact === true &&
+        data.attempt &&
+        ["exam.answer", "exam.flag", "exam.submit", "exam.writtenSubmit"].includes(body.action)
       ) {
         delete data.attempt.questions;
       }
@@ -559,6 +699,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     employeeDetails,
     supabaseUrl: process.env.SUPABASE_URL,
     publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
+    storageSecretKey: process.env.SUPABASE_SECRET_KEY,
     origins,
   });
   const port = Number(process.env.PORT ?? 8083);
