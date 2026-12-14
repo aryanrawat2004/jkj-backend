@@ -261,6 +261,8 @@ export function createApp({
   }
   const configuredStorageKey = storageSecretKey?.trim();
   let storageCheck;
+  let activePhotoUploads = 0;
+  const waitingPhotoUploads = [];
   const loginBuckets = new Map();
   const RATE_WINDOW_MS = 15 * 60 * 1000;
   const MAX_FAILS_PER_CLIENT_ID = 6;
@@ -395,6 +397,31 @@ export function createApp({
     return call("exam.writtenSave");
   }
 
+  async function handleWrittenPhoto(request, response, send, token) {
+    if (activePhotoUploads < 16) {
+      activePhotoUploads++;
+    } else {
+      if (waitingPhotoUploads.length >= 128) {
+        request.resume();
+        throw new HttpError(429, "Photo uploads are busy. Try again in a moment.");
+      }
+      await new Promise((resolve) => waitingPhotoUploads.push(resolve));
+    }
+    try {
+      if (response.destroyed) return;
+      const body = await readJson(request, maxPhotoBase64 + 1024);
+      if (body?.action !== "exam.writtenUpload")
+        throw new HttpError(400, "Invalid upload request.");
+      const data = await uploadWrittenPhoto(body.payload, token);
+      if (data.attempt) delete data.attempt.questions;
+      send(200, data);
+    } finally {
+      const next = waitingPhotoUploads.shift();
+      if (next) next();
+      else activePhotoUploads--;
+    }
+  }
+
   async function getWrittenPhotoLinks(answers) {
     return runInBatches(answers, 8, async ({ question, path }) => {
       if (!path) return { question, url: null };
@@ -471,12 +498,7 @@ export function createApp({
       if (writtenPhoto) {
         const token = authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
         if (!token) throw new HttpError(401, "Sign in to continue.");
-        const body = await readJson(request, maxPhotoBase64 + 1024);
-        if (body?.action !== "exam.writtenUpload")
-          throw new HttpError(400, "Invalid upload request.");
-        const data = await uploadWrittenPhoto(body.payload, token);
-        if (data.attempt) delete data.attempt.questions;
-        send(200, data);
+        await handleWrittenPhoto(request, response, send, token);
         return;
       }
       const writtenImport = request.url === writtenImportPath;
@@ -643,6 +665,28 @@ export function createApp({
       const payload = employee
         ? { action: rpcAction, payload: rpcPayload, session_token: token ?? null }
         : { action: rpcAction, payload: rpcPayload };
+
+      if (employee && rpcAction === "exam.start" && (await writtenStorageStatus()) !== "ready") {
+        const preview = await callSupabaseRpc({
+          base,
+          publishableKey,
+          fetchImpl,
+          endpoint,
+          payload: { ...payload, action: "exam.status", payload: {} },
+        });
+        if (
+          !preview.attempt &&
+          (preview.sectionAEnabled === false ||
+            preview.writtenDurationMinutes ||
+            preview.writtenQuestionCount)
+        ) {
+          throw new HttpError(
+            503,
+            "Photo storage is unavailable. The exam timer has not started. Try again or contact HR.",
+          );
+        }
+        payload.payload = { ...rpcPayload, photoStorageUnavailable: true };
+      }
 
       const data = await callSupabaseRpc({
         base,

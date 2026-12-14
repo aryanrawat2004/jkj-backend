@@ -423,7 +423,7 @@ begin
 
     -- Single active examination session per employee
     delete from jkj_private.employee_sessions
-    where employee_id = employee.id or expires_at <= current_time_at_server;
+    where employee_id = employee.id;
 
     token := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
     insert into jkj_private.employee_sessions (token_hash, employee_id, expires_at)
@@ -500,7 +500,9 @@ begin
     when attempt.id is null and not written_config.section_a_enabled then written_config.duration_minutes
     when attempt.written_questions is not null or (attempt.id is null and written_config.enabled)
       then 30 else settings.duration_minutes end;
-  select count(*) into total_active_questions from jkj_private.questions where active;
+  if attempt.id is null and written_config.section_a_enabled then
+    select count(*) into total_active_questions from jkj_private.questions where active;
+  end if;
 
   if attempt.written_questions is not null and attempt.written_started_at is null
     and attempt.submitted_at is null and (
@@ -530,6 +532,9 @@ begin
 
     when 'exam.start' then
       if attempt.id is null then
+        if written_config.enabled and payload->'photoStorageUnavailable' = 'true'::jsonb then
+          raise sqlstate 'PT409' using message = 'Photo storage is unavailable. The exam timer has not started.';
+        end if;
         if not coalesce((payload->>'confirmed')::boolean, false) then
           raise sqlstate 'PT400' using message = 'Confirm your employee details and examination instructions before starting.';
         end if;

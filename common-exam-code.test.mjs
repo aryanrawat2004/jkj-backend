@@ -532,6 +532,8 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   assert.equal(details.sectionAEnabled, false);
   assert.equal(details.totalQuestions, 0);
   assert.equal(details.writtenQuestionCount, expandedQuestions.length);
+  await assert.rejects(empCall("exam.start", { confirmed: true, photoStorageUnavailable: true }, writtenOnlyToken), { code: "PT409" });
+  assert.equal((await empCall("exam.status", {}, writtenOnlyToken)).attempt, null);
   const direct = await empCall("exam.start", { confirmed: true }, writtenOnlyToken);
   assert.equal(direct.attempt.questions.length, 0);
   assert.deepEqual(direct.attempt.written.questions, expandedQuestions);
@@ -565,4 +567,110 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   const emptied = await adminWritten("admin.saveWrittenSettings", { removeAllWrittenQuestions: true });
   assert.deepEqual(emptied.questionBank, []);
   assert.deepEqual((await empCall("exam.status", {}, writtenOnlyToken)).attempt.written.questions, expandedQuestions);
+});
+
+test("103 simultaneous hybrid exams save five photos each and submit", async (t) => {
+  const { db, adminCall, empCall } = await createTestDb();
+  t.after(() => db.close());
+  const employeeCount = 103;
+  const writtenCount = 5;
+  const examCode = "JKJ-HYBRID-LOAD";
+  await db.exec(`
+    create schema storage;
+    create table storage.buckets (
+      id text primary key, name text, public boolean, file_size_limit integer, allowed_mime_types text[]
+    );
+    create table storage.objects (bucket_id text, name text, primary key (bucket_id, name));
+    insert into jkj_private.employees (employee_code, name)
+    select 'HYBRID-' || n, 'Hybrid load fixture ' || n from generate_series(1, ${employeeCount}) as n;
+  `);
+  for (const file of ["exam-back-lock-upgrade.sql", "written-section-upgrade.sql"]) {
+    await db.exec(await readFile(new URL(file, import.meta.url), "utf8"));
+  }
+  await adminCall("admin.setAccessSettings", { examCode, accessEnabled: true });
+  await db.query("update jkj_private.written_settings set enabled = true, questions = $1", [
+    JSON.stringify(Array.from({ length: writtenCount }, (_, index) => ({
+      id: String(index + 1), english: `Load question ${index + 1}`,
+    }))),
+  ]);
+
+  const jpeg = Buffer.alloc(256 * 1024, 17);
+  jpeg.set([255, 216, 255], 0);
+  jpeg.set([255, 217], jpeg.length - 2);
+  const photo = jpeg.toString("base64");
+  let concurrentStorageWrites = 0;
+  let peakStorageWrites = 0;
+  const server = createApp({
+    supabaseUrl: "https://example.supabase.co",
+    publishableKey: "sb_publishable_test",
+    storageSecretKey: "sb_secret_load_fixture",
+    origins: [],
+    fetchImpl: async (url, request) => {
+      const path = url.pathname;
+      if (path === "/storage/v1/bucket/jkj-written-answers") {
+        return Response.json({ public: false });
+      }
+      const prefix = "/storage/v1/object/jkj-written-answers/";
+      if (path.startsWith(prefix)) {
+        assert.equal(request.body.length, jpeg.length);
+        concurrentStorageWrites++;
+        peakStorageWrites = Math.max(peakStorageWrites, concurrentStorageWrites);
+        try {
+          await db.query("insert into storage.objects values ('jkj-written-answers', $1)", [
+            path.slice(prefix.length),
+          ]);
+        } finally {
+          concurrentStorageWrites--;
+        }
+        return Response.json({});
+      }
+      const { action, payload, session_token } = JSON.parse(request.body);
+      return Response.json(await empCall(action, payload, session_token));
+    },
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const base = `http://127.0.0.1:${server.address().port}/api/employee`;
+  async function request(action, payload, token) {
+    const response = await fetch(base + (action === "exam.writtenUpload" ? "/written-photo" : ""), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ action, payload }),
+    });
+    const data = await response.json();
+    assert.equal(response.status, 200, `${action}: ${data.error ?? "unexpected response"}`);
+    return data;
+  }
+  const all = (fn) => Promise.all(Array.from({ length: employeeCount }, (_, index) => fn(index)));
+  const logins = await all((index) => request("exam.login", {
+    employeeCode: `HYBRID-${index + 1}`, examCode,
+  }));
+  assert.equal(new Set(logins.map(({ token }) => token)).size, employeeCount);
+  const exams = await all((index) => request("exam.start", { confirmed: true }, logins[index].token));
+  assert.ok(exams.every((exam) => exam.attempt.questions.length === 50 && exam.writtenQuestionCount === writtenCount));
+  await all((index) => request("exam.answer", {
+    questionId: exams[index].attempt.questions[0].id, option: 0, compact: true,
+  }, logins[index].token));
+  const transitioned = await all((index) => request("exam.submit", { compact: true }, logins[index].token));
+  assert.ok(transitioned.every((exam) => exam.attempt.written.started && exam.attempt.written.questions.length === writtenCount));
+
+  for (let questionIndex = 0; questionIndex < writtenCount; questionIndex++) {
+    const uploaded = await all((index) => request("exam.writtenUpload", { questionIndex, photo }, logins[index].token));
+    assert.ok(uploaded.every(({ attempt }) => attempt.written.savedQuestions.length === questionIndex + 1));
+  }
+  const completed = await all((index) => request("exam.writtenSubmit", {}, logins[index].token));
+  assert.ok(completed.every(({ attempt }) => attempt.status === "submitted"));
+  assert.ok(peakStorageWrites > 0 && peakStorageWrites <= 16);
+  const totals = await db.query(`
+    select (select count(*)::int from storage.objects) as photos,
+           (select count(*)::int from jkj_private.attempts
+             where submitted_at is not null and answers <> '{}'::jsonb
+               and (select count(*) from jsonb_object_keys(written_uploads)) = ${writtenCount}) as submissions
+  `);
+  assert.deepEqual(totals.rows[0], { photos: employeeCount * writtenCount, submissions: employeeCount });
 });
