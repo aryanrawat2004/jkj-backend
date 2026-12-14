@@ -36,3 +36,11 @@ Run [exam-question-solutions-upgrade.sql](exam-question-solutions-upgrade.sql) a
 Run [exam-code-list-upgrade.sql](exam-code-list-upgrade.sql) after the question solutions upgrade to show all saved code versions in Exam settings, including entries outside the recent activity log.
 
 If you reinstall an older setup script, reapply the common exam code, Back lock, question solutions, and exam code list upgrades in that order. Run `npm test` to verify the Node API and the local Postgres flow.
+
+## Section B photo storage
+
+Apply the complete [written-section-upgrade.sql](written-section-upgrade.sql) after the Back lock upgrade. It creates the private `jkj-written-answers` bucket and adds the Section B database functions. Apply the latest version if the written question bank is already installed.
+
+Copy a secret key beginning with `sb_secret_` from the same Supabase project used by the assessment API. Set it as `SUPABASE_SECRET_KEY` in the backend's ignored `.env` and restart the local Node process. On Render, set the variable under the backend service's **Environment** and save and deploy. Keep the value on the backend. The frontend uses the publishable key.
+
+In **Exam settings → Exam sections**, select **Recheck photo storage** if the page was open during setup. The switch becomes available when the API can reach the private bucket.

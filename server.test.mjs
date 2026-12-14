@@ -264,7 +264,7 @@ test("server generates secure common exam codes, forwards login errors, and rate
 
 test("written photo route sends only JPEG bytes to private storage and resumes duplicate uploads", async (t) => {
   const token = "a".repeat(64);
-  const path = "f0000000-0000-0000-0000-000000000001/0.jpg";
+  const path = "f0000000-0000-0000-0000-000000000001/10.jpg";
   const photo = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]);
   const calls = [];
   const server = createApp({
@@ -276,6 +276,9 @@ test("written photo route sends only JPEG bytes to private storage and resumes d
       calls.push(url.pathname);
       if (url.pathname.startsWith("/storage/")) {
         assert.equal(options.headers.apikey, "sb_secret_test");
+        if (url.pathname.startsWith("/storage/v1/bucket/")) {
+          return Response.json({ public: false });
+        }
         if (url.pathname.includes("/sign/")) {
           return Response.json({ signedURL: "/object/sign/jkj-written-answers/" + path + "?token=test" });
         }
@@ -286,7 +289,7 @@ test("written photo route sends only JPEG bytes to private storage and resumes d
       assert.equal(options.headers.apikey, "sb_publishable_test");
       switch (body.action) {
         case "exam.writtenUploadSlot":
-          assert.deepEqual(body.payload, { questionIndex: 0 });
+          assert.deepEqual(body.payload, { questionIndex: 10 });
           assert.equal(body.session_token, token);
           return Response.json({ path, saved: false });
         case "exam.writtenSave":
@@ -307,7 +310,7 @@ test("written photo route sends only JPEG bytes to private storage and resumes d
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${credential}` },
       body: JSON.stringify({ action, payload }),
     });
-  const payload = { questionIndex: 0, photo: photo.toString("base64") };
+  const payload = { questionIndex: 10, photo: photo.toString("base64") };
   assert.equal((await post("employee/written-photo", "", "exam.writtenUpload", payload)).status, 401);
   assert.equal(calls.length, 0);
   const uploaded = await post("employee/written-photo", token, "exam.writtenUpload", payload);
@@ -319,4 +322,48 @@ test("written photo route sends only JPEG bytes to private storage and resumes d
     question: "Prompt",
     url: "https://example.supabase.co/storage/v1/object/sign/jkj-written-answers/" + path + "?token=test",
   }]);
+});
+
+test("written settings require a reachable private storage bucket before enabling Section B", async (t) => {
+  for (const [secret, isPublic, expected] of [
+    [undefined, false, "missing_key"],
+    ["sb_secret_test", true, "public_bucket"],
+    ["sb_secret_test", false, "ready"],
+  ]) {
+    await t.test(expected, async (st) => {
+      let writes = 0;
+      let storageChecks = 0;
+      const server = createApp({
+        supabaseUrl: "https://example.supabase.co",
+        publishableKey: "sb_publishable_test",
+        storageSecretKey: secret,
+        origins: [],
+        fetchImpl: async (url, options) => {
+          if (url.pathname === "/storage/v1/bucket/jkj-written-answers") {
+            assert.equal(options.headers.apikey, secret);
+            storageChecks++;
+            return Response.json({ public: isPublic });
+          }
+          const { action } = JSON.parse(options.body);
+          if (action === "admin.saveWrittenSettings") writes++;
+          return Response.json({ enabled: writes > 0 });
+        },
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      st.after(() => server.close());
+      const post = (action, payload = {}) => fetch(`http://127.0.0.1:${server.address().port}/api/portal`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer admin.jwt.fixture" },
+        body: JSON.stringify({ action, payload }),
+      });
+      const status = await (await post("admin.writtenSettings")).json();
+      assert.equal(status.storageStatus, expected);
+      assert.equal(status.uploadsReady, expected === "ready");
+      const save = await post("admin.saveWrittenSettings", { enabled: true });
+      assert.equal(save.status, expected === "ready" ? 200 : 503);
+      assert.equal(writes, expected === "ready" ? 1 : 0);
+      assert.equal(storageChecks, secret ? 1 : 0);
+    });
+  }
 });

@@ -43,15 +43,23 @@ const employeeActions = new Set([
   "exam.logEvent",
 ]);
 const writtenPhotoPath = "/api/employee/written-photo";
+const writtenImportPath = "/api/portal/written-import";
 const photoBucket = "jkj-written-answers";
 const maxPhotoBytes = 800_000;
 const maxPhotoBase64 = Math.ceil(maxPhotoBytes / 3) * 4;
 const writtenAdminActions = new Set([
   "admin.writtenSettings",
   "admin.saveWrittenSettings",
+  "admin.importWrittenQuestions",
   "admin.writtenReview",
 ]);
-const paths = new Set(["/api/portal", "/api/employee", "/api/reports/pdf", writtenPhotoPath]);
+const paths = new Set([
+  "/api/portal",
+  "/api/employee",
+  "/api/reports/pdf",
+  writtenPhotoPath,
+  writtenImportPath,
+]);
 const examAccessActions = new Set([
   "admin.setAccessSettings",
   "admin.setExamCode",
@@ -251,7 +259,8 @@ export function createApp({
   if (base.protocol !== "https:" || !publishableKey?.startsWith("sb_publishable_")) {
     throw new Error("Configure an HTTPS SUPABASE_URL and a SUPABASE_PUBLISHABLE_KEY.");
   }
-  const storageReady = Boolean(storageSecretKey?.startsWith("sb_secret_"));
+  const configuredStorageKey = storageSecretKey?.trim();
+  let storageCheck;
   const loginBuckets = new Map();
   const RATE_WINDOW_MS = 15 * 60 * 1000;
   const MAX_FAILS_PER_CLIENT_ID = 6;
@@ -289,11 +298,42 @@ export function createApp({
     entry.count += 1;
   }
 
-  function storageRequest(path, body, contentType) {
-    if (!storageReady) throw new HttpError(503, "Private answer photo storage is not configured.");
+  function writtenStorageStatus() {
+    if (!configuredStorageKey?.startsWith("sb_secret_")) return Promise.resolve("missing_key");
+    const now = Date.now();
+    if (storageCheck && now < storageCheck.expiresAt) return storageCheck.result;
+    const result = (async () => {
+      try {
+        const response = await fetchImpl(new URL(`/storage/v1/bucket/${photoBucket}`, base), {
+          headers: { apikey: configuredStorageKey },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (response.status === 401 || response.status === 403) return "invalid_key";
+        const bucket = await response.json().catch(() => null);
+        if (
+          response.status === 404 ||
+          bucket?.statusCode === "404" ||
+          bucket?.code === "NoSuchBucket"
+        ) {
+          return "missing_bucket";
+        }
+        if (!response.ok || typeof bucket?.public !== "boolean") return "unavailable";
+        return bucket.public ? "public_bucket" : "ready";
+      } catch {
+        return "unavailable";
+      }
+    })();
+    storageCheck = { expiresAt: now + 15_000, result };
+    return result;
+  }
+
+  async function storageRequest(path, body, contentType) {
+    if ((await writtenStorageStatus()) !== "ready") {
+      throw new HttpError(503, "Private answer photo storage is unavailable.");
+    }
     return fetchImpl(new URL(`/storage/v1/object/${path}`, base), {
       method: "POST",
-      headers: { apikey: storageSecretKey, "Content-Type": contentType },
+      headers: { apikey: configuredStorageKey, "Content-Type": contentType },
       body,
       signal: AbortSignal.timeout(12_000),
     });
@@ -303,7 +343,7 @@ export function createApp({
     if (
       !Number.isInteger(payload?.questionIndex) ||
       payload.questionIndex < 0 ||
-      payload.questionIndex > 4 ||
+      payload.questionIndex > 2_147_483_647 ||
       typeof payload.photo !== "string" ||
       payload.photo.length > maxPhotoBase64 ||
       !/^[A-Za-z0-9+/]+={0,2}$/.test(payload.photo)
@@ -336,7 +376,10 @@ export function createApp({
         },
       });
     const { path, saved } = await call("exam.writtenUploadSlot");
-    if (!/^[0-9a-f-]{36}\/[0-4]\.jpg$/.test(path ?? "")) {
+    if (
+      !/^[0-9a-f-]{36}\/[0-9]+\.jpg$/.test(path ?? "") ||
+      !path.endsWith(`/${payload.questionIndex}.jpg`)
+    ) {
       throw new HttpError(502, "No upload location was returned for this question.");
     }
     if (!saved) {
@@ -353,25 +396,20 @@ export function createApp({
   }
 
   async function getWrittenPhotoLinks(answers) {
-    return Promise.all(
-      answers.map(async ({ question, path }) => {
-        if (!path) return { question, url: null };
-        const result = await storageRequest(
-          `sign/${photoBucket}/${path}`,
-          JSON.stringify({ expiresIn: 300 }),
-          "application/json",
-        );
-        if (!result.ok) throw new HttpError(503, "Could not open answer photos. Try again.");
-        const { signedURL } = await result.json();
-        if (
-          typeof signedURL !== "string" ||
-          !signedURL.startsWith(`/object/sign/${photoBucket}/`)
-        ) {
-          throw new HttpError(502, "No answer photo link was returned.");
-        }
-        return { question, url: new URL(`/storage/v1${signedURL}`, base).href };
-      }),
-    );
+    return runInBatches(answers, 8, async ({ question, path }) => {
+      if (!path) return { question, url: null };
+      const result = await storageRequest(
+        `sign/${photoBucket}/${path}`,
+        JSON.stringify({ expiresIn: 300 }),
+        "application/json",
+      );
+      if (!result.ok) throw new HttpError(503, "Could not open answer photos. Try again.");
+      const { signedURL } = await result.json();
+      if (typeof signedURL !== "string" || !signedURL.startsWith(`/object/sign/${photoBucket}/`)) {
+        throw new HttpError(502, "No answer photo link was returned.");
+      }
+      return { question, url: new URL(`/storage/v1${signedURL}`, base).href };
+    });
   }
 
   return createServer(async (request, response) => {
@@ -441,7 +479,11 @@ export function createApp({
         send(200, data);
         return;
       }
-      const body = await readJson(request);
+      const writtenImport = request.url === writtenImportPath;
+      const body = await readJson(request, writtenImport ? 1_048_576 : undefined);
+      if (writtenImport && body?.action !== "admin.importWrittenQuestions") {
+        throw new HttpError(400, "Invalid written question import request.");
+      }
 
       if (pdfReport) {
         const type = body?.type === "individual" ? "individual" : "summary";
@@ -586,11 +628,11 @@ export function createApp({
       if (
         rpcAction === "admin.saveWrittenSettings" &&
         rpcPayload.enabled === true &&
-        !storageReady
+        (await writtenStorageStatus()) !== "ready"
       ) {
         throw new HttpError(
           503,
-          "Configure private answer photo storage before enabling Section B.",
+          "Private answer photo storage is unavailable. Recheck storage in Exam settings before enabling Section B.",
         );
       }
       const endpoint = employee
@@ -636,15 +678,12 @@ export function createApp({
       }
 
       if (writtenAdmin) {
-        send(
-          200,
-          rpcAction === "admin.writtenReview"
-            ? await getWrittenPhotoLinks(data.answers)
-            : {
-                ...data,
-                uploadsReady: storageReady,
-              },
-        );
+        if (rpcAction === "admin.writtenReview") {
+          send(200, await getWrittenPhotoLinks(data.answers));
+        } else {
+          const storageStatus = await writtenStorageStatus();
+          send(200, { ...data, storageStatus, uploadsReady: storageStatus === "ready" });
+        }
         return;
       }
 

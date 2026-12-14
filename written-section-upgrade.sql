@@ -5,9 +5,23 @@ create table if not exists jkj_private.written_settings (
   id boolean primary key default true check (id),
   enabled boolean not null default false,
   duration_minutes integer not null default 30 check (duration_minutes between 1 and 180),
-  questions jsonb not null default '["","","","",""]'
+  questions jsonb not null default '[]'
 );
 insert into jkj_private.written_settings (id) values (true) on conflict do nothing;
+alter table jkj_private.written_settings add column if not exists
+  section_a_enabled boolean not null default true check (section_a_enabled or enabled);
+alter table jkj_private.written_settings alter column questions set default '[]'::jsonb;
+
+-- Convert saved prompts to bank entries. Attempt snapshots and photo paths keep their original order.
+update jkj_private.written_settings s
+set questions = coalesce((
+  select jsonb_agg(case when jsonb_typeof(prompt) = 'string'
+    then jsonb_build_object('id', gen_random_uuid(), 'english', prompt #>> '{}')
+    else prompt end order by position)
+  from jsonb_array_elements(s.questions) with ordinality as q(prompt, position)
+  where jsonb_typeof(prompt) <> 'string' or (prompt #>> '{}') ~ '[^[:space:]]'
+), '[]'::jsonb)
+where exists (select 1 from jsonb_array_elements(s.questions) as q(prompt) where jsonb_typeof(prompt) = 'string');
 
 alter table jkj_private.attempts
   add column if not exists written_questions jsonb,
@@ -28,6 +42,12 @@ declare
   config jkj_private.written_settings%rowtype;
   attempt jkj_private.attempts%rowtype;
   prompts jsonb;
+  question jsonb;
+  question_id text;
+  question_position integer;
+  english text;
+  hindi text;
+  hinglish text;
 begin
   if viewer is null then
     raise sqlstate 'PT401' using message = 'Sign in to continue.';
@@ -43,33 +63,142 @@ begin
   case action
     when 'admin.writtenSettings' then
       select * into config from jkj_private.written_settings where id;
-    when 'admin.saveWrittenSettings' then
-      if coalesce(jsonb_typeof(payload->'enabled'), '') <> 'boolean'
-        or coalesce(payload->>'durationMinutes', '') !~ '^[0-9]{1,3}$'
-        or coalesce(jsonb_typeof(payload->'questions'), '') <> 'array' then
-        raise sqlstate 'PT400' using message = 'Enter five questions and a duration from 1 to 180 minutes.';
+    when 'admin.saveWrittenSettings', 'admin.importWrittenQuestions' then
+      if action = 'admin.importWrittenQuestions' and (payload - 'importQuestions') <> '{}'::jsonb then
+        raise sqlstate 'PT400' using message = 'Invalid written question import request.';
       end if;
-      if (payload->>'durationMinutes')::integer not between 1 and 180
-        or jsonb_array_length(payload->'questions') <> 5
-        or exists (
+      select * into config from jkj_private.written_settings where id for update;
+      if payload ? 'sectionAEnabled' then
+        if jsonb_typeof(payload->'sectionAEnabled') is distinct from 'boolean' then
+          raise sqlstate 'PT400' using message = 'Choose whether Section A is enabled.';
+        end if;
+        config.section_a_enabled := (payload->>'sectionAEnabled')::boolean;
+      end if;
+      if payload ? 'enabled' then
+        if jsonb_typeof(payload->'enabled') is distinct from 'boolean' then
+          raise sqlstate 'PT400' using message = 'Choose whether Section B is enabled.';
+        end if;
+        config.enabled := (payload->>'enabled')::boolean;
+      end if;
+      if payload ? 'durationMinutes' then
+        if coalesce(payload->>'durationMinutes', '') !~ '^[0-9]{1,3}$' then
+          raise sqlstate 'PT400' using message = 'Enter a Section B duration from 1 to 180 minutes.';
+        end if;
+        config.duration_minutes := (payload->>'durationMinutes')::integer;
+        if config.duration_minutes not between 1 and 180 then
+          raise sqlstate 'PT400' using message = 'Enter a Section B duration from 1 to 180 minutes.';
+        end if;
+      end if;
+      if payload ? 'questions' then
+        if jsonb_typeof(payload->'questions') is distinct from 'array' then
+          raise sqlstate 'PT400' using message = 'Enter a list of written questions.';
+        end if;
+        if exists (
           select 1 from jsonb_array_elements(payload->'questions') as q(item)
           where jsonb_typeof(item) <> 'string' or length(item #>> '{}') > 1000
         ) then
-        raise sqlstate 'PT400' using message = 'Enter five questions and a duration from 1 to 180 minutes.';
+          raise sqlstate 'PT400' using message = 'Enter written questions of up to 1,000 characters each.';
+        end if;
+        if exists (
+          select 1 from jsonb_array_elements(config.questions) as q(item)
+          where coalesce(item->>'hindi', '') <> '' or coalesce(item->>'hinglish', '') <> ''
+        ) then
+          raise sqlstate 'PT409' using message = 'Refresh the written question bank before editing translated questions.';
+        end if;
+        select jsonb_agg(jsonb_build_object('id', gen_random_uuid(), 'english',
+          regexp_replace(item, '^[[:space:]]+|[[:space:]]+$', '', 'g')) order by num)
+        into prompts from jsonb_array_elements_text(payload->'questions') with ordinality as q(item, num)
+        where item ~ '[^[:space:]]';
+        config.questions := coalesce(prompts, '[]'::jsonb);
       end if;
-      select jsonb_agg(regexp_replace(item, '^[[:space:]]+|[[:space:]]+$', '', 'g') order by num)
-      into prompts from jsonb_array_elements_text(payload->'questions') with ordinality as q(item, num);
-      if (payload->>'enabled')::boolean then
-        if prompts @> '[""]'::jsonb then
-          raise sqlstate 'PT400' using message = 'Fill in all five written questions before enabling Section B.';
+      if payload ? 'question' then
+        question := payload->'question';
+        if jsonb_typeof(question) is distinct from 'object'
+          or jsonb_typeof(question->'english') is distinct from 'string'
+          or coalesce(jsonb_typeof(question->'hindi'), 'string') <> 'string'
+          or coalesce(jsonb_typeof(question->'hinglish'), 'string') <> 'string' then
+          raise sqlstate 'PT400' using message = 'Enter a question in English and optional Hindi and Hinglish translations.';
         end if;
-        if (select count(*) from jkj_private.questions where active) < 50 then
-          raise sqlstate 'PT409' using message = 'Section A requires at least 50 active MCQs.';
+        english := regexp_replace(question->>'english', '^[[:space:]]+|[[:space:]]+$', '', 'g');
+        hindi := regexp_replace(coalesce(question->>'hindi', ''), '^[[:space:]]+|[[:space:]]+$', '', 'g');
+        hinglish := regexp_replace(coalesce(question->>'hinglish', ''), '^[[:space:]]+|[[:space:]]+$', '', 'g');
+        if english = '' or greatest(length(english), length(hindi), length(hinglish)) > 1000 then
+          raise sqlstate 'PT400' using message = 'Enter an English question. Each language supports up to 1,000 characters.';
         end if;
+        question_id := nullif(question->>'id', '');
+        if question_id is null and payload ? 'createId'
+          and coalesce(payload->>'createId', '') !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then
+          raise sqlstate 'PT400' using message = 'Invalid written question identifier.';
+        end if;
+        question := jsonb_build_object('id', coalesce(question_id, payload->>'createId', gen_random_uuid()::text),
+          'english', english, 'hindi', hindi, 'hinglish', hinglish);
+        if question_id is null then
+          if not config.questions @> jsonb_build_array(jsonb_build_object('id', question->>'id')) then
+            config.questions := config.questions || jsonb_build_array(question);
+          end if;
+        else
+          select (position - 1)::integer into question_position
+          from jsonb_array_elements(config.questions) with ordinality as q(item, position)
+          where item->>'id' = question_id;
+          if not found then
+            raise sqlstate 'PT404' using message = 'This written question no longer exists.';
+          end if;
+          config.questions := jsonb_set(config.questions, array[question_position::text], question);
+        end if;
+      end if;
+      if payload ? 'removeQuestionId' then
+        select coalesce(jsonb_agg(item order by position), '[]'::jsonb) into config.questions
+        from jsonb_array_elements(config.questions) with ordinality as q(item, position)
+        where item->>'id' is distinct from payload->>'removeQuestionId';
+      end if;
+      if (payload->'removeAllWrittenQuestions') = 'true'::jsonb then
+        if config.enabled then
+          raise sqlstate 'PT409' using message = 'Disable Section B in Exam settings before removing all written questions.';
+        end if;
+        config.questions := '[]'::jsonb;
+      end if;
+      if action = 'admin.importWrittenQuestions' then
+        if jsonb_typeof(payload->'importQuestions') is distinct from 'array' then
+          raise sqlstate 'PT400' using message = 'Select a workbook with written questions to import.';
+        end if;
+        if jsonb_array_length(payload->'importQuestions') = 0 or exists (
+          select 1 from jsonb_array_elements(payload->'importQuestions') as q(item)
+          where jsonb_typeof(item) is distinct from 'object'
+            or coalesce(item->>'id', '') !~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+            or jsonb_typeof(item->'english') is distinct from 'string'
+            or coalesce(item->>'english', '') !~ '[^[:space:]]'
+            or coalesce(jsonb_typeof(item->'hindi'), 'string') <> 'string'
+            or coalesce(jsonb_typeof(item->'hinglish'), 'string') <> 'string'
+            or greatest(length(item->>'english'), length(item->>'hindi'), length(item->>'hinglish')) > 1000
+        ) then
+          raise sqlstate 'PT400' using message = 'Every row needs an English question. Each language supports up to 1,000 characters.';
+        end if;
+        select coalesce(jsonb_agg(jsonb_build_object(
+          'id', item->>'id', 'english', item->>'english',
+          'hindi', coalesce(item->>'hindi', ''), 'hinglish', coalesce(item->>'hinglish', '')
+        ) order by position), '[]'::jsonb)
+        into prompts
+        from (
+          select distinct on (item->>'id') item, position
+          from jsonb_array_elements(payload->'importQuestions') with ordinality as q(item, position)
+          where not (config.questions @> jsonb_build_array(jsonb_build_object('id', item->>'id')))
+          order by item->>'id', position
+        ) as pending;
+        config.questions := config.questions || prompts;
+      end if;
+      if not config.section_a_enabled and not config.enabled then
+        raise sqlstate 'PT400' using message = 'Enable at least one exam section.';
+      end if;
+      if config.enabled and jsonb_array_length(config.questions) = 0 then
+        raise sqlstate 'PT400' using message = 'Section B needs at least one written question when enabled.';
+      end if;
+      if config.enabled and config.section_a_enabled and payload ?| array['enabled','sectionAEnabled']
+        and (select count(*) from jkj_private.questions where active) < 50 then
+        raise sqlstate 'PT409' using message = 'A two-section exam requires at least 50 active MCQs.';
       end if;
       update jkj_private.written_settings
-      set enabled = (payload->>'enabled')::boolean,
-          duration_minutes = (payload->>'durationMinutes')::integer, questions = prompts
+      set section_a_enabled = config.section_a_enabled, enabled = config.enabled,
+          duration_minutes = config.duration_minutes, questions = config.questions
       where id returning * into config;
     when 'admin.writtenReview' then
       if coalesce(payload->>'id', '') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then
@@ -84,13 +213,17 @@ begin
       end if;
       return jsonb_build_object('answers', coalesce((
         select jsonb_agg(jsonb_build_object(
-          'question', q.prompt, 'path', attempt.written_uploads->>(q.num - 1)::text
+          'question', coalesce(q.prompt->>'english', q.prompt #>> '{}'),
+          'path', attempt.written_uploads->>(q.num - 1)::text
         ) order by q.num)
-        from jsonb_array_elements_text(attempt.written_questions) with ordinality as q(prompt, num)
+        from jsonb_array_elements(attempt.written_questions) with ordinality as q(prompt, num)
       ), '[]'::jsonb));
     else raise sqlstate 'PT400' using message = 'Unknown action.';
   end case;
-  return jsonb_build_object('enabled', config.enabled, 'durationMinutes', config.duration_minutes, 'questions', config.questions);
+  return jsonb_build_object('sectionAEnabled', config.section_a_enabled, 'writtenBankBulkActions', true,
+    'enabled', config.enabled, 'durationMinutes', config.duration_minutes, 'questionBank', config.questions,
+    'questions', (select coalesce(jsonb_agg(item->>'english' order by position), '[]'::jsonb)
+      from jsonb_array_elements(config.questions) with ordinality as q(item, position)));
 end;
 $function$;
 
@@ -362,6 +495,9 @@ begin
   end if;
   select * into written_config from jkj_private.written_settings where id;
   minutes := case
+    when attempt.id is not null and jsonb_array_length(attempt.questions) = 0
+      then attempt.written_duration_minutes
+    when attempt.id is null and not written_config.section_a_enabled then written_config.duration_minutes
     when attempt.written_questions is not null or (attempt.id is null and written_config.enabled)
       then 30 else settings.duration_minutes end;
   select count(*) into total_active_questions from jkj_private.questions where active;
@@ -408,37 +544,41 @@ begin
           raise sqlstate 'PT403' using message = 'This examination has closed. Please contact HR.';
         end if;
 
-        if written_config.enabled and total_active_questions < 50 then
+        if written_config.section_a_enabled and written_config.enabled and total_active_questions < 50 then
           raise sqlstate 'PT409' using message = 'Section A requires at least 50 active MCQs. Contact HR.';
         end if;
-        select jsonb_agg(
-          jsonb_build_object(
-            'id', q.id,
-            'english', q.english,
-            'hindi', q.hindi,
-            'options', (
-              select jsonb_agg(
-                jsonb_build_object(
-                  'english', opt.item->>'english',
-                  'hindi', opt.item->>'hindi',
-                  'sourceIndex', opt.ord - 1
+        if written_config.section_a_enabled then
+          select jsonb_agg(
+            jsonb_build_object(
+              'id', q.id,
+              'english', q.english,
+              'hindi', q.hindi,
+              'options', (
+                select jsonb_agg(
+                  jsonb_build_object(
+                    'english', opt.item->>'english',
+                    'hindi', opt.item->>'hindi',
+                    'sourceIndex', opt.ord - 1
+                  )
+                  order by random()
                 )
-                order by random()
+                from jsonb_array_elements(q.options) with ordinality as opt(item, ord)
               )
-              from jsonb_array_elements(q.options) with ordinality as opt(item, ord)
             )
+            order by random()
           )
-          order by random()
-        )
-        into exam_questions
-        from (
-          select id, english, hindi, options from jkj_private.questions
-          where active order by random()
-          limit (case when written_config.enabled then 50 else null end)
-        ) q;
+          into exam_questions
+          from (
+            select id, english, hindi, options from jkj_private.questions
+            where active order by random()
+            limit (case when written_config.enabled then 50 else null end)
+          ) q;
 
-        if exam_questions is null then
-          raise sqlstate 'PT409' using message = 'No questions are available.';
+          if exam_questions is null then
+            raise sqlstate 'PT409' using message = 'No questions are available.';
+          end if;
+        else
+          exam_questions := '[]'::jsonb;
         end if;
 
         select coalesce(max(attempt_number), 0) into prev_attempt_number
@@ -447,7 +587,7 @@ begin
         current_time_at_server := clock_timestamp();
         insert into jkj_private.attempts (
           employee_id, questions, started_at, deadline, attempt_number, is_current, exam_code_version,
-          written_questions, written_duration_minutes
+          written_questions, written_duration_minutes, written_started_at
         )
         values (
           employee.id,
@@ -458,7 +598,8 @@ begin
           true,
           settings.exam_code_version,
           case when written_config.enabled then written_config.questions end,
-          case when written_config.enabled then written_config.duration_minutes end
+          case when written_config.enabled then written_config.duration_minutes end,
+          case when not written_config.section_a_enabled then current_time_at_server end
         )
         returning * into attempt;
 
@@ -512,13 +653,18 @@ begin
       end if;
 
     when 'exam.writtenUploadSlot', 'exam.writtenSave' then
-      if coalesce(payload->>'questionIndex', '') !~ '^[0-4]$' then
+      if coalesce(payload->>'questionIndex', '') !~ '^(0|[1-9][0-9]{0,9})$' then
+        raise sqlstate 'PT400' using message = 'Choose a valid written question.';
+      elsif (payload->>'questionIndex')::bigint > 2147483647 then
         raise sqlstate 'PT400' using message = 'Choose a valid written question.';
       end if;
       written_index := (payload->>'questionIndex')::integer;
       if attempt.written_started_at is null or attempt.submitted_at is not null
         or current_time_at_server >= attempt.deadline then
         raise sqlstate 'PT409' using message = 'Section B is closed or has not started.';
+      end if;
+      if written_index >= jsonb_array_length(attempt.written_questions) then
+        raise sqlstate 'PT400' using message = 'Choose a valid written question.';
       end if;
       photo_path := attempt.id::text || '/' || written_index || '.jpg';
       if action = 'exam.writtenUploadSlot' then
@@ -538,14 +684,18 @@ begin
         raise sqlstate 'PT409' using message = 'Complete Section A first.';
       end if;
       if attempt.submitted_at is null and current_time_at_server < attempt.deadline then
-        if not (attempt.written_uploads ?& array['0', '1', '2', '3', '4']) then
-          raise sqlstate 'PT409' using message = 'Upload all five answer photos before submitting.';
+        if exists (
+          select 1 from generate_series(0, jsonb_array_length(attempt.written_questions) - 1) as q(index)
+          where not (attempt.written_uploads ? index::text)
+        ) then
+          raise sqlstate 'PT409' using message = 'Upload an answer photo for every written question before submitting.';
         end if;
         update jkj_private.attempts
         set submitted_at = current_time_at_server, finalized_at = current_time_at_server
         where id = attempt.id returning * into attempt;
         perform jkj_private.log_exam_event('exam_submitted', employee.id, attempt.id,
-          jsonb_build_object('answeredCount', (select count(*) from jsonb_object_keys(attempt.answers)), 'writtenCount', 5));
+          jsonb_build_object('answeredCount', (select count(*) from jsonb_object_keys(attempt.answers)),
+            'writtenCount', jsonb_array_length(attempt.written_questions)));
       end if;
 
     when 'exam.logEvent' then
@@ -573,9 +723,14 @@ begin
     ),
     'examName', settings.exam_name,
     'totalQuestions', case when attempt.id is not null then jsonb_array_length(attempt.questions)
+      when not written_config.section_a_enabled then 0
       when written_config.enabled then 50 else total_active_questions end,
+    'sectionAEnabled', case when attempt.id is not null then jsonb_array_length(attempt.questions) > 0
+      else written_config.section_a_enabled end,
     'writtenDurationMinutes', case when attempt.id is not null then attempt.written_duration_minutes
       when written_config.enabled then written_config.duration_minutes end,
+    'writtenQuestionCount', case when attempt.id is not null then jsonb_array_length(attempt.written_questions)
+      when written_config.enabled then jsonb_array_length(written_config.questions) end,
     'totalMarks', settings.total_marks,
     'durationMinutes', minutes,
     'serverTime', current_time_at_server,
@@ -587,8 +742,12 @@ begin
       'deadline', attempt.deadline,
       'written', case when attempt.written_questions is not null then jsonb_build_object(
         'started', attempt.written_started_at is not null,
-        'questions', case when attempt.written_started_at is not null then attempt.written_questions else '[]'::jsonb end,
-        'savedQuestions', (select coalesce(jsonb_agg(key::integer order by key), '[]'::jsonb)
+        'questions', case when attempt.written_started_at is not null then (
+          select coalesce(jsonb_agg(coalesce(prompt->>'english', prompt #>> '{}') order by position), '[]'::jsonb)
+          from jsonb_array_elements(attempt.written_questions) with ordinality as q(prompt, position)
+        ) else '[]'::jsonb end,
+        'localizedQuestions', case when attempt.written_started_at is not null then attempt.written_questions else '[]'::jsonb end,
+        'savedQuestions', (select coalesce(jsonb_agg(key::integer order by key::integer), '[]'::jsonb)
           from jsonb_object_keys(attempt.written_uploads) as uploaded(key))
       ) end,
       'status', case when attempt.submitted_at is not null then 'submitted'

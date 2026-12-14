@@ -417,6 +417,8 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   for (const file of ["exam-back-lock-upgrade.sql", "written-section-upgrade.sql", "written-section-upgrade.sql"]) {
     await db.exec(await readFile(new URL(file, import.meta.url), "utf8"));
   }
+  await db.exec(`update jkj_private.written_settings set questions = '["Old prompt", "", "  "]';`);
+  await db.exec(await readFile(new URL("written-section-upgrade.sql", import.meta.url), "utf8"));
   const adminWritten = async (action, payload = {}, viewer = "00000000-0000-0000-0000-000000000001") =>
     db.transaction(async (tx) => {
       await tx.exec("set local role authenticated");
@@ -426,7 +428,10 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
       ])).rows[0].data;
     });
   await adminCall("admin.setAccessSettings", { examCode: "JKJ-8K4P2X", accessEnabled: true });
-  assert.equal((await adminWritten("admin.writtenSettings")).enabled, false);
+  const initial = await adminWritten("admin.writtenSettings");
+  assert.equal(initial.enabled, false);
+  assert.deepEqual(initial.questionBank.map(({ english }) => english), ["Old prompt"]);
+  assert.ok(initial.questionBank[0].id);
   await assert.rejects(adminWritten("admin.writtenSettings", {}, "00000000-0000-0000-0000-000000000002"), {
     code: "PT403",
   });
@@ -437,7 +442,7 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   };
   const legacy = await signIn("1045");
   await empCall("exam.start", { confirmed: true }, legacy);
-  const questions = ["First", "Second", "Third", "Fourth", "Fifth"];
+  const questions = Array.from({ length: 12 }, (_, index) => `Written question ${index + 1}`);
   await adminWritten("admin.saveWrittenSettings", { enabled: true, questions, durationMinutes: 20 });
   assert.equal((await empCall("exam.submit", {}, legacy)).attempt.status, "submitted");
 
@@ -445,7 +450,8 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   const started = await empCall("exam.start", { confirmed: true }, token);
   assert.equal(started.attempt.questions.length, 50);
   assert.equal(Date.parse(started.attempt.deadline) - Date.parse(started.attempt.startedAt), 1_800_000);
-  assert.deepEqual(started.attempt.written, { started: false, questions: [], savedQuestions: [] });
+  assert.deepEqual(started.attempt.written, { started: false, questions: [], localizedQuestions: [], savedQuestions: [] });
+  assert.equal(started.writtenQuestionCount, questions.length);
   assert.equal(started.writtenDurationMinutes, 20);
   await assert.rejects(empCall("exam.writtenUploadSlot", { questionIndex: 0 }, token), { code: "PT409" });
   await adminWritten("admin.saveWrittenSettings", { enabled: true, questions: ["New", ...questions.slice(1)], durationMinutes: 15 });
@@ -462,20 +468,24 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   await assert.rejects(empCall("exam.writtenSave", { questionIndex: 0 }, token), { code: "PT409" });
 
   let attemptId;
-  for (let questionIndex = 0; questionIndex < 5; questionIndex++) {
+  await assert.rejects(empCall("exam.writtenUploadSlot", { questionIndex: questions.length }, token), { code: "PT400" });
+  for (let questionIndex = 0; questionIndex < questions.length; questionIndex++) {
     const { path } = await empCall("exam.writtenUploadSlot", { questionIndex }, token);
     attemptId = path.split("/")[0];
     await db.query("insert into storage.objects values ('jkj-written-answers', $1)", [path]);
     const saved = await empCall("exam.writtenSave", { questionIndex }, token);
     assert.ok(saved.attempt.written.savedQuestions.includes(questionIndex));
+    if (questionIndex === 4) {
+      await assert.rejects(empCall("exam.writtenSubmit", {}, token), { code: "PT409" });
+    }
   }
   const resumed = await empCall("exam.status", {}, token);
-  assert.deepEqual(resumed.attempt.written.savedQuestions, [0, 1, 2, 3, 4]);
+  assert.deepEqual(resumed.attempt.written.savedQuestions, questions.map((_, index) => index));
   assert.equal((await empCall("exam.writtenSubmit", {}, token)).attempt.status, "submitted");
   assert.equal((await empCall("exam.writtenSubmit", {}, token)).attempt.status, "submitted");
   const { answers: review } = await adminWritten("admin.writtenReview", { id: attemptId });
   assert.deepEqual(review.map(({ question }) => question), questions);
-  assert.equal(review[4].path, attemptId + "/4.jpg");
+  assert.equal(review[11].path, attemptId + "/11.jpg");
 
   const remainingToken = await signIn("1004");
   await empCall("exam.start", { confirmed: true }, remainingToken);
@@ -490,4 +500,69 @@ test("written sections snapshot settings, lock MCQs and retain uploaded photos",
   await expire();
   assert.equal((await empCall("exam.status", {}, remainingToken)).attempt.status, "expired");
   await assert.rejects(empCall("exam.writtenSave", { questionIndex: 0 }, remainingToken), { code: "PT409" });
+
+  await assert.rejects(
+    adminWritten("admin.saveWrittenSettings", { sectionAEnabled: false, enabled: false }),
+    { code: "PT400" },
+  );
+  const savedQuestions = await adminWritten("admin.saveWrittenSettings", { questions });
+  assert.equal(savedQuestions.sectionAEnabled, true);
+  assert.equal(savedQuestions.enabled, true);
+  assert.equal(savedQuestions.durationMinutes, 15);
+  const addPayload = {
+    createId: "00000000-0000-0000-0000-000000000099",
+    question: { id: "", english: "Explain the process.", hindi: "प्रक्रिया समझाएँ।", hinglish: "Process samjhayen." },
+  };
+  await adminWritten("admin.saveWrittenSettings", addPayload);
+  const added = await adminWritten("admin.saveWrittenSettings", addPayload);
+  const localized = added.questionBank.at(-1);
+  assert.equal(added.questionBank.length, questions.length + 1);
+  assert.equal(localized.hindi, "प्रक्रिया समझाएँ।");
+  await adminWritten("admin.saveWrittenSettings", {
+    question: { ...localized, hinglish: "Process bataiye." },
+  });
+  await db.exec("update jkj_private.questions set active = false;");
+  const writtenOnly = await adminWritten("admin.saveWrittenSettings", {
+    sectionAEnabled: false, enabled: true, durationMinutes: 25,
+  });
+  const expandedQuestions = [...questions, localized.english];
+  assert.deepEqual(writtenOnly.questions, expandedQuestions);
+  const writtenOnlyToken = await signIn("1036");
+  const details = await empCall("exam.status", {}, writtenOnlyToken);
+  assert.equal(details.sectionAEnabled, false);
+  assert.equal(details.totalQuestions, 0);
+  assert.equal(details.writtenQuestionCount, expandedQuestions.length);
+  const direct = await empCall("exam.start", { confirmed: true }, writtenOnlyToken);
+  assert.equal(direct.attempt.questions.length, 0);
+  assert.deepEqual(direct.attempt.written.questions, expandedQuestions);
+  assert.equal(direct.attempt.written.localizedQuestions.at(-1).hinglish, "Process bataiye.");
+  assert.equal(direct.attempt.written.started, true);
+  assert.equal(Date.parse(direct.attempt.deadline) - Date.parse(direct.attempt.startedAt), 1_500_000);
+  await adminWritten("admin.saveWrittenSettings", { sectionAEnabled: true, enabled: false });
+  const afterRemove = await adminWritten("admin.saveWrittenSettings", { removeQuestionId: localized.id });
+  assert.deepEqual(afterRemove.questions, questions);
+  const reloaded = await empCall("exam.status", {}, writtenOnlyToken);
+  assert.equal(reloaded.sectionAEnabled, false);
+  assert.equal(reloaded.attempt.deadline, direct.attempt.deadline);
+  assert.deepEqual(reloaded.attempt.written.questions, expandedQuestions);
+  const mcqOnly = await empCall("exam.status", {}, await signIn("1055"));
+  assert.equal(mcqOnly.sectionAEnabled, true);
+  assert.equal(mcqOnly.writtenDurationMinutes, null);
+
+  const importRow = {
+    id: "10000000-0000-0000-0000-000000000001",
+    english: "Explain how you greet a guest.",
+    hindi: "बताइए कि आप मेहमान का स्वागत कैसे करते हैं।",
+    hinglish: "Batayein ki aap guest ka swagat kaise karte hain.",
+  };
+  await adminWritten("admin.importWrittenQuestions", { importQuestions: [importRow] });
+  const imported = await adminWritten("admin.importWrittenQuestions", { importQuestions: [importRow] });
+  assert.equal(imported.questionBank.length, questions.length + 1);
+  assert.deepEqual(imported.questionBank.at(-1), importRow);
+  await assert.rejects(adminWritten("admin.importWrittenQuestions", {
+    importQuestions: [importRow, { ...importRow, english: "" }],
+  }), { code: "PT400" });
+  const emptied = await adminWritten("admin.saveWrittenSettings", { removeAllWrittenQuestions: true });
+  assert.deepEqual(emptied.questionBank, []);
+  assert.deepEqual((await empCall("exam.status", {}, writtenOnlyToken)).attempt.written.questions, expandedQuestions);
 });
