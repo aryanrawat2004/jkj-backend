@@ -1,3 +1,4 @@
+import { createWrittenEvaluation } from "./written-evaluation.mjs";
 import { randomInt } from "node:crypto";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
@@ -43,6 +44,8 @@ const employeeActions = new Set([
   "exam.logEvent",
 ]);
 const writtenPhotoPath = "/api/employee/written-photo";
+const evaluationPath = "/api/portal/written-evaluation";
+const evaluationActions = new Set(["admin.listWrittenEvaluations", "admin.approveWrittenEvaluation", "admin.suggestWrittenEvaluation"]);
 const writtenImportPath = "/api/portal/written-import";
 const photoBucket = "jkj-written-answers";
 const maxPhotoBytes = 800_000;
@@ -59,6 +62,7 @@ const paths = new Set([
   "/api/reports/pdf",
   writtenPhotoPath,
   writtenImportPath,
+  evaluationPath,
 ]);
 const examAccessActions = new Set([
   "admin.setAccessSettings",
@@ -251,6 +255,7 @@ export function createApp({
   supabaseUrl,
   publishableKey,
   storageSecretKey,
+  lovableGatewayKey,
   origins,
   employeeDetails = {},
   fetchImpl = fetch,
@@ -260,6 +265,7 @@ export function createApp({
     throw new Error("Configure an HTTPS SUPABASE_URL and a SUPABASE_PUBLISHABLE_KEY.");
   }
   const configuredStorageKey = storageSecretKey?.trim();
+  const evaluate = createWrittenEvaluation({ base, storageKey: configuredStorageKey, gatewayKey: lovableGatewayKey, fetchImpl, HttpError, runInBatches });
   let storageCheck;
   let activePhotoUploads = 0;
   const waitingPhotoUploads = [];
@@ -499,6 +505,24 @@ export function createApp({
         const token = authorization?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
         if (!token) throw new HttpError(401, "Sign in to continue.");
         await handleWrittenPhoto(request, response, send, token);
+        return;
+      }
+      if (request.url === evaluationPath) {
+        const body = await readJson(request, 3_230_000);
+        if (!evaluationActions.has(body?.action) || !body.payload || typeof body.payload !== "object") {
+          throw new HttpError(400, "Invalid evaluation request.");
+        }
+        const listing = body.action === "admin.listWrittenEvaluations";
+        if (!listing && (typeof body.payload.id !== "string" || body.payload.id.length !== 36))
+          throw new HttpError(400, "Select a valid attempt.");
+        await callSupabaseRpc({
+          base, publishableKey, fetchImpl, authorization,
+          endpoint: listing ? "jkj_portal" : "jkj_admin_written",
+          payload: listing
+            ? { action: "admin.overview", payload: {} }
+            : { action: "admin.writtenReview", payload: { id: body.payload.id } },
+        });
+        send(200, await evaluate(body.action, body.payload));
         return;
       }
       const writtenImport = request.url === writtenImportPath;
@@ -783,6 +807,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     supabaseUrl: process.env.SUPABASE_URL,
     publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
     storageSecretKey: process.env.SUPABASE_SECRET_KEY,
+    lovableGatewayKey: process.env.LOVABLE_API_KEY,
     origins,
   });
   const port = Number(process.env.PORT ?? 8083);
