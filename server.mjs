@@ -1,3 +1,4 @@
+import { startEvaluationWorker, scorePdf } from "./evaluation-worker.mjs";
 import { createWrittenEvaluation } from "./written-evaluation.mjs";
 import { randomInt } from "node:crypto";
 import { createServer } from "node:http";
@@ -45,7 +46,7 @@ const employeeActions = new Set([
 ]);
 const writtenPhotoPath = "/api/employee/written-photo";
 const evaluationPath = "/api/portal/written-evaluation";
-const evaluationActions = new Set(["admin.listWrittenEvaluations", "admin.approveWrittenEvaluation", "admin.suggestWrittenEvaluation"]);
+const evaluationActions = new Set(["admin.listWrittenEvaluations", "admin.approveWrittenEvaluation", "admin.suggestWrittenEvaluation", "admin.writtenEvaluation"]);
 const writtenImportPath = "/api/portal/written-import";
 const photoBucket = "jkj-written-answers";
 const maxPhotoBytes = 800_000;
@@ -256,6 +257,7 @@ export function createApp({
   publishableKey,
   storageSecretKey,
   lovableGatewayKey,
+  enableEvaluationWorker = false,
   origins,
   employeeDetails = {},
   fetchImpl = fetch,
@@ -266,6 +268,9 @@ export function createApp({
   }
   const configuredStorageKey = storageSecretKey?.trim();
   const evaluate = createWrittenEvaluation({ base, storageKey: configuredStorageKey, gatewayKey: lovableGatewayKey, fetchImpl, HttpError, runInBatches });
+  const stopWorker = enableEvaluationWorker && configuredStorageKey && lovableGatewayKey
+    ? startEvaluationWorker({ base, storageKey: configuredStorageKey, fetchImpl, evaluate, callSupabaseRpc })
+    : undefined;
   let storageCheck;
   let activePhotoUploads = 0;
   const waitingPhotoUploads = [];
@@ -445,7 +450,7 @@ export function createApp({
     });
   }
 
-  return createServer(async (request, response) => {
+  const server = createServer(async (request, response) => {
     const origin = request.headers.origin;
     response.setHeader("Vary", "Origin");
     response.setHeader("Cache-Control", "no-store");
@@ -508,9 +513,38 @@ export function createApp({
         return;
       }
       if (request.url === evaluationPath) {
-        const body = await readJson(request, 3_230_000);
+        await callSupabaseRpc({ base, publishableKey, fetchImpl, authorization,
+          endpoint: "jkj_admin_written", payload: { action: "admin.writtenSettings", payload: {} } });
+        const body = await readJson(request, 13_000_000);
         if (!evaluationActions.has(body?.action) || !body.payload || typeof body.payload !== "object") {
           throw new HttpError(400, "Invalid evaluation request.");
+        }
+        if (body.action === "admin.writtenEvaluation") {
+          const { operation, ...input } = body.payload;
+          if (operation === "pdf") {
+            await callSupabaseRpc({ base, publishableKey, fetchImpl, authorization, endpoint: "jkj_portal",
+              payload: { action: "admin.overview", payload: {} } });
+            if (!Array.isArray(input.header) || input.header.length < 1 || input.header.length > 14 ||
+              !Array.isArray(input.rows) || input.rows.length > 500 ||
+              ![input.header, ...input.rows].every((row) => Array.isArray(row) && row.length === input.header.length &&
+                row.every((cell) => typeof cell === "number" || (typeof cell === "string" && cell.length <= 500))) ||
+              typeof input.title !== "string" || input.title.length > 100)
+              throw new HttpError(400, "Invalid results export.");
+            send(200, { pdf: await scorePdf(input) });
+            return;
+          }
+          if (operation === "queue" && (!lovableGatewayKey || !configuredStorageKey)) {
+            throw new HttpError(503, "The written evaluation worker needs the Lovable AI Gateway and private storage keys.");
+          }
+          const result = await callSupabaseRpc({ base, publishableKey, fetchImpl, authorization,
+            endpoint: "jkj_admin_evaluation", payload: { action: operation, payload: input } });
+          if (operation === "list") {
+            const legacy = await evaluate("admin.listWrittenEvaluations", {});
+            send(200, { evaluations: result, aiAvailable: Boolean(lovableGatewayKey), legacy: legacy.reviews });
+          } else {
+            send(200, result);
+          }
+          return;
         }
         const listing = body.action === "admin.listWrittenEvaluations";
         if (!listing && (typeof body.payload.id !== "string" || body.payload.id.length !== 36))
@@ -785,6 +819,8 @@ export function createApp({
       else send(503, { error: "The assessment service is temporarily unavailable." });
     }
   });
+  if (stopWorker) server.once("close", stopWorker);
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -808,6 +844,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
     storageSecretKey: process.env.SUPABASE_SECRET_KEY,
     lovableGatewayKey: process.env.LOVABLE_API_KEY,
+    enableEvaluationWorker: true,
     origins,
   });
   const port = Number(process.env.PORT ?? 8083);
