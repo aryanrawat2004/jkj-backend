@@ -62,10 +62,13 @@ const server = createApp({
   fetchImpl: async (input, options) => {
     const url = new URL(input);
     assert.equal(url.hostname, "fixture.supabase.co");
+    if (url.pathname.includes("/storage/v1/bucket/")) return Response.json({ public: false });
+    if (url.pathname.includes("/storage/v1/object/list/")) return Response.json([]);
     assert.equal(options.headers.Authorization, "Bearer fixture.admin.token");
     if (url.pathname.endsWith("/jkj_admin_written")) return Response.json({});
     if (url.pathname.endsWith("/jkj_admin_evaluation")) {
       const body = JSON.parse(options.body);
+      if (body.action === "list") return Response.json([]);
       assert.equal(body.action, "queue");
       return Response.json({ status: "queued" });
     }
@@ -81,6 +84,10 @@ try {
     body:JSON.stringify({action:"admin.writtenEvaluation",payload:{operation:"queue",source:"stored",id}})});
   assert.equal(response.status,200);
   assert.deepEqual(await response.json(),{status:"queued"});
+  const listing = await fetch(endpoint,{method:"POST",headers:{Authorization:"Bearer fixture.admin.token","Content-Type":"application/json"},
+    body:JSON.stringify({action:"admin.writtenEvaluation",payload:{operation:"list"}})});
+  assert.equal(listing.status,200);
+  assert.deepEqual(await listing.json(),{evaluations:[],legacy:[],aiAvailable:true});
   console.log("The authenticated queue route returns without calling the AI provider.");
 } finally {
   await new Promise((resolve) => server.close(resolve));

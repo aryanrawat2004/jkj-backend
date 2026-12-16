@@ -117,6 +117,7 @@ async function callSupabaseRpc({
   endpoint,
   authorization,
   payload,
+  expectList = false,
 }) {
   const upstream = await fetchImpl(new URL(`/rest/v1/rpc/${endpoint}`, base), {
     method: "POST",
@@ -168,7 +169,7 @@ async function callSupabaseRpc({
       "Supabase could not complete this request.",
     );
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
+  if (!data || typeof data !== "object" || Array.isArray(data) !== expectList) {
     throw new HttpError(502, "Supabase returned an invalid assessment response.");
   }
   return data;
@@ -537,7 +538,7 @@ export function createApp({
             throw new HttpError(503, "The written evaluation worker needs the Lovable AI Gateway and private storage keys.");
           }
           const result = await callSupabaseRpc({ base, publishableKey, fetchImpl, authorization,
-            endpoint: "jkj_admin_evaluation", payload: { action: operation, payload: input } });
+            endpoint: "jkj_admin_evaluation", payload: { action: operation, payload: input }, expectList: operation === "list" });
           if (operation === "list") {
             const legacy = await evaluate("admin.listWrittenEvaluations", {});
             send(200, { evaluations: result, aiAvailable: Boolean(lovableGatewayKey), legacy: legacy.reviews });
