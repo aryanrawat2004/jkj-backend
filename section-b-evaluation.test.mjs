@@ -92,3 +92,78 @@ try {
 } finally {
   await new Promise((resolve) => server.close(resolve));
 }
+
+const geminiRequests = [];
+const geminiServer = createApp({
+  supabaseUrl: "https://fixture.supabase.co",
+  publishableKey: "sb_publishable_fixture",
+  storageSecretKey: "sb_secret_fixture",
+  geminiApiKey: "fixture_gemini_key",
+  origins: [],
+  fetchImpl: async (input, options) => {
+    const url = new URL(input);
+    if (url.hostname === "generativelanguage.googleapis.com") {
+      geminiRequests.push({ url: url.toString(), headers: options.headers, body: JSON.parse(options.body) });
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { thought: true, text: "thinking..." },
+                {
+                  text: JSON.stringify({
+                    answers: [1, 2, 3, 4, 5].map((question) => ({
+                      question,
+                      transcription: `Answer ${question}`,
+                      mark: question === 4 ? null : question + 4,
+                      remark: `Remark ${question}`,
+                    })),
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    assert.equal(url.hostname, "fixture.supabase.co");
+    if (url.pathname.includes("/storage/v1/bucket/")) return Response.json({ public: false });
+    if (url.pathname.includes("/storage/v1/object/list/")) return Response.json([]);
+    assert.equal(options.headers.Authorization, "Bearer fixture.admin.token");
+    if (url.pathname.endsWith("/jkj_admin_written")) return Response.json({ answers: [] });
+    if (url.pathname.endsWith("/jkj_admin_evaluation")) return Response.json([]);
+    throw new Error(`Unexpected upstream request: ${url}`);
+  },
+});
+geminiServer.listen(0, "127.0.0.1");
+await once(geminiServer, "listening");
+try {
+  const endpoint = `http://127.0.0.1:${geminiServer.address().port}/api/portal/written-evaluation`;
+  const listing = await fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: "Bearer fixture.admin.token", "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "admin.writtenEvaluation", payload: { operation: "list" } }),
+  });
+  assert.equal(listing.status, 200);
+  assert.deepEqual(await listing.json(), { evaluations: [], legacy: [], aiAvailable: true });
+
+  const suggest = await fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: "Bearer fixture.admin.token", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "admin.suggestWrittenEvaluation",
+      payload: { id, photos: ["/9j/2Q=="], prompts: ["Q1"] },
+    }),
+  });
+  assert.equal(suggest.status, 200);
+  const suggested = await suggest.json();
+  assert.equal(suggested.answers.length, 5);
+  assert.equal(suggested.answers[0].mark, 5);
+  assert.equal(suggested.answers[3].mark, null);
+  assert.equal(geminiRequests.length, 1);
+  assert.equal(geminiRequests[0].headers["x-goog-api-key"], "fixture_gemini_key");
+  assert.equal(geminiRequests[0].body.contents[0].parts[1].inlineData.data, "/9j/2Q==");
+  console.log("Gemini API evaluation route passed.");
+} finally {
+  await new Promise((resolve) => geminiServer.close(resolve));
+}

@@ -257,6 +257,8 @@ export function createApp({
   supabaseUrl,
   publishableKey,
   storageSecretKey,
+  geminiApiKey,
+  geminiModel,
   lovableGatewayKey,
   enableEvaluationWorker = false,
   origins,
@@ -268,8 +270,20 @@ export function createApp({
     throw new Error("Configure an HTTPS SUPABASE_URL and a SUPABASE_PUBLISHABLE_KEY.");
   }
   const configuredStorageKey = storageSecretKey?.trim();
-  const evaluate = createWrittenEvaluation({ base, storageKey: configuredStorageKey, gatewayKey: lovableGatewayKey, fetchImpl, HttpError, runInBatches });
-  const stopWorker = enableEvaluationWorker && configuredStorageKey && lovableGatewayKey
+  const configuredGeminiKey = geminiApiKey?.trim();
+  const configuredGatewayKey = lovableGatewayKey?.trim();
+  const aiConfigured = Boolean(configuredGeminiKey || configuredGatewayKey);
+  const evaluate = createWrittenEvaluation({
+    base,
+    storageKey: configuredStorageKey,
+    geminiKey: configuredGeminiKey,
+    geminiModel,
+    gatewayKey: configuredGatewayKey,
+    fetchImpl,
+    HttpError,
+    runInBatches,
+  });
+  const stopWorker = enableEvaluationWorker && configuredStorageKey && aiConfigured
     ? startEvaluationWorker({ base, storageKey: configuredStorageKey, fetchImpl, evaluate, callSupabaseRpc })
     : undefined;
   let storageCheck;
@@ -534,14 +548,14 @@ export function createApp({
             send(200, { pdf: await scorePdf(input) });
             return;
           }
-          if (operation === "queue" && (!lovableGatewayKey || !configuredStorageKey)) {
-            throw new HttpError(503, "The written evaluation worker needs the Lovable AI Gateway and private storage keys.");
+          if (operation === "queue" && (!aiConfigured || !configuredStorageKey)) {
+            throw new HttpError(503, "The written evaluation worker needs GEMINI_API_KEY and private storage keys.");
           }
           const result = await callSupabaseRpc({ base, publishableKey, fetchImpl, authorization,
             endpoint: "jkj_admin_evaluation", payload: { action: operation, payload: input }, expectList: operation === "list" });
           if (operation === "list") {
             const legacy = await evaluate("admin.listWrittenEvaluations", {});
-            send(200, { evaluations: result, aiAvailable: Boolean(lovableGatewayKey), legacy: legacy.reviews });
+            send(200, { evaluations: result, aiAvailable: aiConfigured, legacy: legacy.reviews });
           } else {
             send(200, result);
           }
@@ -844,6 +858,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     supabaseUrl: process.env.SUPABASE_URL,
     publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
     storageSecretKey: process.env.SUPABASE_SECRET_KEY,
+    geminiApiKey: process.env.GEMINI_API_KEY,
+    geminiModel: process.env.GEMINI_MODEL,
     lovableGatewayKey: process.env.LOVABLE_API_KEY,
     enableEvaluationWorker: true,
     origins,
